@@ -424,6 +424,15 @@ u32 backend_window_generation(void) { return __atomic_load_n(&g_sdl3.generation,
 u32 backend_window_changes(void) { return __atomic_load_n(&g_sdl3.window_changes, __ATOMIC_ACQUIRE); }
 void backend_window_size(int* w, int* h) {
     u64 s = g_opt_headless ? 0 : __atomic_load_n(&g_sdl3.wsize, __ATOMIC_RELAXED);
+    if (!s && !g_opt_headless && g_settings.window_size && g_settings.window_size[0]) {
+        /* WxH, its logical size: the display's scale takes its own pixels from it */
+        unsigned ww = 0, hh = 0;
+        if (sscanf(g_settings.window_size, "%ux%u", &ww, &hh) == 2 && ww >= 160 && hh >= 90 && ww <= 16384 && hh <= 16384)
+            s = ww | ((u64)hh << 32);
+        else
+            WARN("window_size=%s isn't WxH (e.g. 960x540): the window keeps 1280x720's logical size\n",
+                 g_settings.window_size);
+    }
     if (!s && !g_opt_headless) s = 1280 | (720ull << 32);
     *w = (int)(u32)s;
     *h = (int)(u32)(s >> 32);

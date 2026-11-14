@@ -3761,10 +3761,33 @@ static ShaderInfo mesh_info(u32 sph[32]) {
     ShaderInfo si = {0};
     sph[0] = sph0(1, 1);
     sph[13] = 0xfu << 12 | 1u << 21; /* the output map: the position (bits 428-431) and generic 1.y (bit 437) */
-    si.mesh = (ShMesh){1, 0x80, 40, 2, 0, 3, 0, {0}};
+    si.mesh = (ShMesh){1, 0x80, 40, 2, 0, 3, 0, 0, {0}};
     si.mesh.prim_sph[0] = 0x010c1081u; /* a geometry SPH with passthrough on, generic 0.x (bit 432) */
     si.mesh.prim_sph[13] = 1u << 16;
     return si;
+}
+/* The same mesh program as the stand-in translates it where the device has no VK_EXT_mesh_shader (mesh_standin.h):
+   a compute entry point, no MeshShadingEXT capability, and its outputs in the record buffer's stores */
+static void test_mesh_standin(const char* dir) {
+    u8 code[16 * 40] = {0};
+    u32 n = mesh_program(code), sph[32] = {0};
+    ShaderInfo si = mesh_info(sph);
+    si.mesh.standin = 1;
+    size_t count = 0;
+    u32* spv = sm86_to_spirv(code, n * 16, ST_MS, sph, &si, &count);
+    CHECK(spv != NULL);
+    if (!spv) {
+        fprintf(stderr, "mesh stand-in: %s\n", si.first_unsupported);
+        return;
+    }
+    CHECK(!spv_declares(spv, count, 5283 /* MeshShadingEXT */));
+    u32 at[8], k = spv_find(spv, count, 15 /* OpEntryPoint */, at, 8);
+    CHECK(k >= 1 && spv[at[0] + 1] == 5 /* Compute */);
+    if (!(k >= 1 && spv[at[0] + 1] == 5))
+        fprintf(stderr, "mesh stand-in: %u entry points, the first of model %u\n", k,
+                k ? spv[at[0] + 1] : 0);
+    CHECK(keep_module(dir, "ms_standin", spv, count));
+    free(spv);
 }
 static void test_mesh(const char* dir) {
     u8 code[16 * 40] = {0};
@@ -3881,7 +3904,7 @@ static void test_mesh_after_task(const char* dir) {
     sph[0] = 0x020c0c81u;          /* a tessellation evaluation SPH, as the hardware runs it */
     sph[13] = 1u << 12 | 1u << 16; /* position.x and generic 0.x */
     ShaderInfo si = {0};
-    si.mesh = (ShMesh){1, 0x20, 1, 1, 1, 3, 0, {0}};
+    si.mesh = (ShMesh){1, 0x20, 1, 1, 1, 3, 0, 0, {0}};
     size_t count = 0;
     u32* spv = sm86_to_spirv(code, n * 16, ST_MS, sph, &si, &count);
     CHECK(spv != NULL);
@@ -4878,6 +4901,7 @@ int main(int argc, char** argv) {
     test_memory_eval();
     test_uldc_word_key(dir);
     test_mesh(dir);
+    test_mesh_standin(dir);
     test_task(dir);
     test_mesh_after_task(dir);
     test_mesh_output_bytes();

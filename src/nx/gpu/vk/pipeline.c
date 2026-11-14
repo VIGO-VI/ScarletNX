@@ -546,6 +546,7 @@ static void cbufs_fit_limits(void) {
 
 /* descriptors of each type in one set: the binding ranges in shader.h */
 static VkDescriptorType binding_type(u32 i) {
+    if (i == SNX_VKB_MESHREC || i == SNX_VKB_MESHSCRATCH) return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     if (i == SNX_VKB_SMAP || i == SNX_VKB_CAPTURE) return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     if (i == SNX_VKB_TEXARRAY || i == SNX_VKB_TEXDEPTH) return VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     if (i == SNX_VKB_TEXFUNCS || i == SNX_VKB_TEXMAP) return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -673,6 +674,11 @@ void vk_pipeline_init(void) {
         if (!s) g_vk_buffer_image_slots = buffer_slots;
         for (i = 0; i < SNX_VKB_END; i++) {
             if (i == SNX_VKB_CAPTURE && (s != 1 || !vk_capture_tiles_supported())) continue;
+            /* the stand-in's two buffers: the mesh program's set (0) and the task program's (2), which the vertex
+               program made for a mesh program reads and its dispatches write (mesh_standin.h) */
+            if ((i == SNX_VKB_MESHREC || i == SNX_VKB_MESHSCRATCH) && s != shader_vk_set(ST_MS) &&
+                s != shader_vk_set(ST_TS))
+                continue;
             /* Each graphics stage has storage bindings within both per-stage and whole-pipeline limits. */
             if (i >= SNX_VKB_IMG && i < SNX_VKB_RS && i - SNX_VKB_IMG >= image_slots) continue;
             if (i >= SNX_VKB_TEXARRAY && !g_shader_texture_arrays) continue;
@@ -910,6 +916,7 @@ static void sh_key_info(ShaderInfo* si, int stage, const u32 mask[SH_KEY_WORDS],
         si->tex_rect_mask = mask[12] | (u64)mask[13] << 32;
         shader_query_hint_unpack(mask + 14, si->tex_query_hint);
         si->prim_mask = mask[6]; /* the generics the draw's mesh program writes per primitive (vk_shader_mesh) */
+        si->prim_flat = (int)(mask[25] >> 30 & 1); /* the stand-in's: flat, without PerPrimitiveEXT */
     } else if (stage == ST_TS || stage == ST_MS) {
         /* vk_shader_mesh's words: the per-primitive SPH (word 3) is read from the code (sh_mesh_sph) */
         si->mesh.threads = (u16)mask[0];
@@ -918,6 +925,8 @@ static void sh_key_info(ShaderInfo* si, int stage, const u32 mask[SH_KEY_WORDS],
         si->mesh.max_primitives = (u16)(mask[1] >> 16);
         si->mesh.has_task = (u8)mask[2];
         si->mesh.primitive_vertices = (u8)(mask[2] >> 8);
+        si->mesh.standin = (u8)(mask[25] >> 31); /* vk_shader_mesh's: the compute stand-in for a device without mesh
+                                                    shaders */
         si->tex_rect_mask = mask[12] | (u64)mask[13] << 32;
         shader_query_hint_unpack(mask + 14, si->tex_query_hint);
     } else {
@@ -1310,13 +1319,13 @@ VkSh* vk_shader_get_ex(const DsState* ds, u64 gva, u64 gva_a, int stage, u64 int
     return s;
 }
 
-VkSh* vk_shader_mesh(const DsState* ds, u64 gva, int stage, const DsMeshKey* k) {
+VkSh* vk_shader_mesh(const DsState* ds, u64 gva, int stage, const DsMeshKey* k, int standin) {
     int mesh = stage == ST_MS;
     u32 w0 = mesh ? k->mesh_threads | (u32)k->mesh_payload << 16 : k->task_threads | (u32)k->task_payload << 16;
     u32 w1 = mesh ? k->max_vertices | (u32)k->max_primitives << 16 : 0;
     u32 w2 = mesh ? k->has_task | (u32)k->primitive_vertices << 8 : 0, w3 = mesh ? k->prim_sph : 0;
     return vk_shader_get(ds, gva, 0, stage, w0 | (u64)w1 << 32, w2 | (u64)w3 << 32, 0, 0, 0, 0, 0, 0, 0, NULL, NULL, 0,
-                         0, 0, 0);
+                         0, 0, standin ? 0x80000000u : 0);
 }
 /* whether the constant buffer words s's translation read (BRX jump tables) still hold in ds's bound buffers, as
    vk_shader_get checks them on each hit */
@@ -1443,7 +1452,7 @@ static void pipe_info(const PipeKey* k, VkShaderModule fs, PipeInfo* o) {
                                                         .module = modules[s],
                                                         .pName = "main"};
         if (k->mesh && s < 2) {
-            o->st[o->nst].pNext = &o->warp;
+            if (g_vk.mesh_warp_required) o->st[o->nst].pNext = &o->warp;
             /* a workgroup of fewer invocations than a warp is one subgroup, its lanes the first ones */
             if (k->mesh & PIPE_MESH_WHOLE(s ? ST_TS : ST_MS))
                 o->st[o->nst].flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;

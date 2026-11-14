@@ -1025,7 +1025,19 @@ static int binary_op(uint32_t op) {
         case SPV_OP_SHIFT_RIGHT_ARITHMETIC:
         case SPV_OP_SHIFT_RIGHT_LOGICAL:
         case SPV_OP_S_DIV:
+        case SPV_OP_U_DIV:
+        case SPV_OP_F_SUB:
+        case SPV_OP_F_MOD:
+        case SPV_OP_I_ADD:
+        case SPV_OP_S_LESS_THAN:
         case SPV_OP_S_GREATER_THAN:
+        case SPV_OP_U_GREATER_THAN:
+        case SPV_OP_S_LESS_THAN_EQUAL:
+        case SPV_OP_S_GREATER_THAN_EQUAL:
+        case SPV_OP_U_GREATER_THAN_EQUAL:
+        case SPV_OP_U_LESS_THAN_EQUAL:
+        case SPV_OP_LOGICAL_AND:
+        case SPV_OP_LOGICAL_OR:
         case SPV_OP_U_LESS_THAN:
         case SPV_OP_VECTOR_TIMES_SCALAR: return 1;
         default: return 0;

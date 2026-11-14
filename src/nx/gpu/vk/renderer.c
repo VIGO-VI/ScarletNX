@@ -745,22 +745,25 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
             char cs_why[256];
             u64 cs_skipped = vk_cs_skipped(cs_why, sizeof cs_why);
             LOG("vulkan: %llu draws, %llu skipped (%llu mesh draws, %llu skipped); %llu dispatches in %llu batches "
-                "(%llu ms waiting), %llu skipped%s; "
+                "(%llu ms waiting, %llu a network's pass stood in for), %llu skipped%s; "
                 "%llu finishes (%llu ms); %llu reads past queued releases (%llu samples counts written on the GPU); "
                 "%llu descriptor sets written, %llu reused (%u descriptor pools, %llu sets with texture arrays taken "
                 "from them); "
-                "%llu draws kept the last one's shaders and pipeline (%llu checked), %llu its targets\n",
+                "%llu draws kept the last one's shaders and pipeline (%llu checked), %llu its targets; "
+                "mesh stand-in: %llu begun, %llu no task program, %llu failed to begin, %llu with a fragment program, %llu "
+                "without\n",
                 (unsigned long long)g_vk_drawn, (unsigned long long)g_vk_skipped, (unsigned long long)g_vk_mesh_draws,
                 (unsigned long long)(g_vk_mesh_draws - g_vk_mesh_drawn), (unsigned long long)g_vk_dispatches,
                 (unsigned long long)g_vk_cs_batches,
                 (unsigned long long)(__atomic_load_n(&g_vk_cs_wait_ns, __ATOMIC_RELAXED) / 1000000),
-                (unsigned long long)cs_skipped, cs_why, (unsigned long long)g_vk_finishes,
+                (unsigned long long)g_cs_standins, (unsigned long long)cs_skipped, cs_why, (unsigned long long)g_vk_finishes,
                 (unsigned long long)(g_vk_finish_ns / 1000000),
                 (unsigned long long)__atomic_load_n(&g_vk_release_forwards, __ATOMIC_RELAXED),
                 (unsigned long long)__atomic_load_n(&g_vk_counts_on_gpu, __ATOMIC_RELAXED),
                 (unsigned long long)g_vk_dset_new, (unsigned long long)g_vk_dset_reused, vk_desc_pools(),
                 (unsigned long long)vk_desc_array_sets(), (unsigned long long)g_vk_draw_kept,
-                (unsigned long long)g_vk_draw_checked, (unsigned long long)g_vk_targets_kept);
+                (unsigned long long)g_vk_draw_checked, (unsigned long long)g_vk_targets_kept, (unsigned long long)g_ms_begun,
+                (unsigned long long)g_ms_nostask, (unsigned long long)g_ms_skips);
             {
                 static u64 synced_was;
                 if (g_rec_barriers_synced != synced_was)
@@ -774,7 +777,19 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
                 vk_pipeline_stats(&pipes, &hits, &make_ms, &pipe_ms, &shaders, &shader_ms);
                 vk_tex_stats(&uploads, &upload_bytes);
                 vk_tex_partial_stats(&partial, &partial_bytes);
-                LOG("vulkan: %llu shaders translated (%llu ms), %llu pipelines made (%llu from the cache, %llu ms "
+                {
+                u64 c[5] = {0};
+                vk_tex_rehash_stats(c);
+                LOG("vulkan: texture checks: %llu a storage image the GPU wrote, %llu a copy pending, %llu a write in "
+                    "place, %llu a changed hash, %llu unchanged\n",
+                    (unsigned long long)c[0], (unsigned long long)c[1], (unsigned long long)c[2],
+                    (unsigned long long)c[3], (unsigned long long)c[4]);
+                u64 tfirst = 0, tagain = 0;
+                vk_tex_first_stats(&tfirst, &tagain);
+                LOG("vulkan: texture uploads: %llu of a texture new to this run, %llu of one loaded again\n",
+                    (unsigned long long)tfirst, (unsigned long long)tagain);
+            }
+            LOG("vulkan: %llu shaders translated (%llu ms), %llu pipelines made (%llu from the cache, %llu ms "
                     "making, %llu ms waited for), %llu render targets made, %llu texture uploads (%llu MB), %llu of "
                     "them some blocks alone (%llu MB); %llu frames over 50 ms in the last 600, the slowest %llu ms\n",
                     (unsigned long long)shaders, (unsigned long long)shader_ms, (unsigned long long)pipes,
@@ -973,6 +988,7 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
 static void vkr_present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt, const i32 crop[4],
                                u32 transform, u64 released_ns, u64 period_ns, u32 shown_syncpt) {
     SNX_ZONE(z_present, "present");
+    vk_ms_fill_report();
     vk_lock();
     vk_buf_writable_abort(); /* a draw abandoned during setup has no shader writes to land */
     vk_render_end();
@@ -988,6 +1004,8 @@ static void vkr_present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout
         } else
             src = cpu_frame(cpu_addr, w, h, pitch, layout, bhl, fmt);
     }
+    LOG_LIMIT(4, "present: the buffer at %llx, %ux%u, %u bytes a line: %s\n", (unsigned long long)cpu_addr, w, h,
+              pitch, src ? "a render target the game drew into" : "no render target (copied from guest memory)");
     /* the part of the buffer shown: vi's crop, or all of it */
     u32 x0 = 0, y0 = 0, x1 = w, y1 = h;
     if (crop[2] > crop[0] && crop[3] > crop[1] && crop[0] >= 0 && crop[1] >= 0) {

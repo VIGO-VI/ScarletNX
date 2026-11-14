@@ -448,10 +448,13 @@ static void mesh_choose(int has_ext, const VkPhysicalDeviceMeshShaderFeaturesEXT
                       : !f->meshShader                                          ? "no meshShader"
                       : !f13->subgroupSizeControl || !f13->computeFullSubgroups ? "no subgroup size control"
                       : sp.minSubgroupSize > 32 || sp.maxSubgroupSize < 32      ? "no subgroups of 32"
-                      : (sp.requiredSubgroupSizeStages & VK_SHADER_STAGE_MESH_BIT_EXT) == 0
+                      /* a stage that cannot require a size still runs a workgroup of 32 as one subgroup, its lanes
+                         in order, when the driver's largest subgroup is a warp (MoltenVK: 4 to 32, required 0) */
+                      : (sp.requiredSubgroupSizeStages & VK_SHADER_STAGE_MESH_BIT_EXT) == 0 && sp.maxSubgroupSize != 32
                           ? "no required subgroup size in the mesh stage"
                           : NULL;
     g_vk.has_mesh = why == NULL;
+    g_vk.mesh_warp_required = (sp.requiredSubgroupSizeStages & VK_SHADER_STAGE_MESH_BIT_EXT) != 0;
     g_vk.has_task = g_vk.has_mesh && f->taskShader && (sp.requiredSubgroupSizeStages & both) == both;
     g_vk.mesh_stages = g_vk.has_mesh ? VK_SHADER_STAGE_MESH_BIT_EXT | (g_vk.has_task ? both : 0) : 0;
     u32 groups = g_vk.has_task ? mp.maxTaskWorkGroupCount[0] : mp.maxMeshWorkGroupCount[0];
@@ -463,11 +466,22 @@ static void mesh_choose(int has_ext, const VkPhysicalDeviceMeshShaderFeaturesEXT
     g_vk.mesh_output_bytes_max = mp.maxMeshOutputMemorySize;
     g_vk.mesh_vertex_granule = mp.meshOutputPerVertexGranularity;
     g_vk.mesh_primitive_granule = mp.meshOutputPerPrimitiveGranularity;
+    if (has_ext)
+        LOG("vulkan: mesh extension: subgroups %u to %u, required-size stages %#x, meshShader %d taskShader %d, "
+            "subgroupSizeControl %d computeFullSubgroups %d\n",
+            sp.minSubgroupSize, sp.maxSubgroupSize, (unsigned)sp.requiredSubgroupSizeStages, f->meshShader ? 1 : 0,
+            f->taskShader ? 1 : 0, f13->subgroupSizeControl ? 1 : 0, f13->computeFullSubgroups ? 1 : 0);
     if (why)
         LOG("vulkan: mesh draws are skipped: %s%s\n", g_settings.mesh_draws ? "this GPU has " : "", why);
     else
         LOG("vulkan: mesh draws use VK_EXT_mesh_shader%s\n",
             g_vk.has_task ? " with task shaders" : ", without task shaders");
+    /* no mesh shaders: the task and mesh programs run as compute programs, and a vertex program draws their records
+       (mesh_standin.h) */
+    g_vk.has_mesh_standin = !g_vk.has_mesh;
+    if (g_vk.has_mesh_standin)
+        LOG("vulkan: mesh draws use the compute stand-in%s\n",
+            g_vk.has_mesh ? "" : " (this GPU has no VK_EXT_mesh_shader)");
 }
 /* How the ASTC textures the GPU decodes are held, where it samples BCn but not ASTC (astc_mode, gpu/texture/astc_bc.h):
    Auto takes BC7 or Exact by the budget of the heap images go to as the device starts, which the line says with its

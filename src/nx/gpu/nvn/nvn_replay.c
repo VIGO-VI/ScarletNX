@@ -444,6 +444,8 @@ static int run(void* arg) {
         case JOB_PRESENT: {
             if (j->present_order != g_nvn.replay.present_walked + 1) return 0;
             const NvnReplayPresent* p = &j->present;
+            LOG_LIMIT(3, "nvn: present of the guest buffer at %llx (gpu_trace_target takes it), %ux%u\n",
+                      (unsigned long long)p->gva, p->w, p->h);
             u64 cpu = p->gva ? gmmu_translate(p->gva) : 0;
             if (g_renderer_up && cpu) {
                 if (g_renderer->present_hdr) g_renderer->present_hdr(&p->hdr);

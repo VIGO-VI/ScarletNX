@@ -23,6 +23,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/ledger.h"
+#include "nx/gpu/mesh_standin.h"
 #include "nx/gpu/vk/pipeline_parts.h"
 #include "nx/gpu/vk/descriptors.h"
 #include "nx/gpu/vk/descriptor_heaps.h"
@@ -132,6 +133,7 @@ void vk_pass_ends_log(void) {
     for (u32 i = 0; i < PASS_SITES && g_pass_ends[i].file; i++) g_pass_ends[i].n = 0;
 }
 
+int vk_render_open(void) { return g_rp.open; }
 void vk_render_end_at(const char* file, int line) {
     if (!g_rp.open) return;
     if (g_rp.clears) rp_record(); /* clears with nothing drawn after them still clear */
@@ -2511,6 +2513,13 @@ typedef struct {
     VkViewport vp;
     u64 slots;
 } ScreenSlots;
+/* ---- a mesh draw's stand-in (mesh_standin.h) ---- */
+/* the standin's buffers of the draw in progress: the descriptors stage_set binds, and what the dispatches read */
+static struct {
+    VkBuffer buf;
+    u64 off, size;
+} g_ms_rec, g_ms_scratch;
+static int g_ms_on;
 static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
                                   u32* fb, u64* scaled, TexRes* res, const VkDrawStorage* draw, DrawImages* images,
                                   const ScreenSlots* screen, const XfbBind* xfb);
@@ -2637,6 +2646,13 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
     if ((stage == DS_TASK || stage == DS_MESH) && (g_mesh_first || frame_consts(&cb, &co)))
         dw_buffer(&d, set, SNX_VKB_RS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, g_mesh_first ? g_mesh_first : cb,
                   g_mesh_first ? g_mesh_first_off : co, 16);
+    /* the stand-in's record and scratch buffers (mesh_standin.h): the mesh program's set and its task program's */
+    if (g_ms_on && (stage == DS_MESH || stage == DS_TASK)) {
+        dw_buffer(&d, set, SNX_VKB_MESHREC, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, g_ms_rec.buf, g_ms_rec.off,
+                  g_ms_rec.size);
+        dw_buffer(&d, set, SNX_VKB_MESHSCRATCH, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, g_ms_scratch.buf, g_ms_scratch.off,
+                  g_ms_scratch.size);
+    }
     if (stage == ST_FS && (s->si.advanced_blend_mask & SH_CAPTURE_TILED)) {
         if (!g_capture_draw.images || !g_capture_draw.images->tile_buffer) return VK_NULL_HANDLE;
         dw_buffer(&d, set, SNX_VKB_CAPTURE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -3019,6 +3035,7 @@ static void pr_dynamic(VkCommandBuffer cb, const PipeKey* k, int minus_one, int 
     if ((d & VK_DYN_PR_PATCH) && k->tes) DYN(patch, k->patch, rec_CmdSetPatchControlPointsEXT(cb, k->patch));
 }
 u64 g_vk_drawn, g_vk_skipped, g_vk_mesh_draws, g_vk_mesh_drawn;
+u64 g_ms_nostask, g_ms_begun, g_ms_skips, g_ms_fs, g_ms_nofs;
 u64 g_vk_capture_draws, g_vk_capture_primitives, g_vk_capture_capped;
 
 /* The viewport's size with the transform off: the surface clip's, at most the device's viewport dimensions at the
@@ -3145,6 +3162,11 @@ typedef struct {
        the generics the mesh program writes per primitive, which key fs0 */
     int mesh;
     u32 prim;
+    /* the stand-in of a mesh draw where the device has no VK_EXT_mesh_shader (mesh_standin.h): meshprog is the mesh
+       program, its own bindings and output map, and vs the vertex program made for it, which the draw's pipeline takes
+       for the vertex stage */
+    VkSh* meshprog;
+    int standin;
 } DrawShaders;
 /* a draw's vertex layout (vi, which the pipeline key holds too without dynamic vertex input) and its bindings, for
    finding their buffers each draw: binding b reads guest stream key[b] & 31 from its base offset key[b] >> 5 on, with
@@ -3285,22 +3307,36 @@ static int mesh_shaders(const DsState* ds, DrawShaders* o) {
     const DsPrograms* p = &ds->prog;
     const DsMeshKey* k = &p->mesh_key;
     *o = (DrawShaders){.mesh = 1, .topology = 4, .attr_int = ds->vfmt.is_int, .attr_sint = ds->vfmt.is_sint};
-    if (!g_vk.has_mesh) return 0; /* device.c's mesh_choose said why */
+    /* A device without VK_EXT_mesh_shader draws them with the compute stand-in (mesh_standin.h), behind the same
+       experimental mesh_draws setting as the extension: the stand-in draws the world, at a frame time still to be
+       brought down (docs/platforms/nx/ounce.md, "The stand-in") */
+    int standin = !g_vk.has_mesh && g_vk.has_mesh_standin;
+    if (!g_vk.has_mesh && !standin) return 0; /* device.c's mesh_choose said why */
     if (!p->mesh || k->has_task != (p->task != 0)) {
         LOG_LIMIT(4, "vulkan: a mesh draw with %s mesh program and %s task program (skipped)\n", p->mesh ? "a" : "no",
                   p->task ? "a" : "no");
         return 0;
     }
-    if (p->task && (!g_vk.has_task || g_vk_stage_sets <= (u32)shader_vk_set(ST_TS))) {
+    if (!standin && p->task && (!g_vk.has_task || g_vk_stage_sets <= (u32)shader_vk_set(ST_TS))) {
         LOG_LIMIT(1, "vulkan: this GPU has no task shaders, or too few descriptor sets for them: mesh draws with a "
                      "task program are skipped\n");
         return 0;
     }
-    o->vs = vk_shader_mesh(ds, p->mesh, ST_MS, k);
-    o->tcs = p->task ? vk_shader_mesh(ds, p->task, ST_TS, k) : NULL;
-    int bad = !o->vs || o->vs->failed ? 1 : p->task && (!o->tcs || o->tcs->failed) ? 2 : 0;
+    o->meshprog = vk_shader_mesh(ds, p->mesh, ST_MS, k, standin);
+    o->tcs = p->task ? vk_shader_mesh(ds, p->task, ST_TS, k, standin) : NULL;
+    o->vs = o->meshprog;
+    int bad = !o->meshprog || o->meshprog->failed ? 1 : p->task && (!o->tcs || o->tcs->failed) ? 2 : 0;
+    if (!bad && standin) {
+        /* a mesh program whose output map names nothing a fragment program reads has no vertex program to make: its
+           draws are not drawn */
+        u8 gens[33];
+        if (!shader_mesh_slots(&o->meshprog->si, gens)) {
+            LOG_LIMIT(1, "vulkan: a mesh draw with no output slot can't be stood in for (skipped)\n");
+            bad = 3;
+        }
+    }
     if (bad) {
-        const VkSh* s = bad == 1 ? o->vs : o->tcs;
+        const VkSh* s = bad == 1 ? o->meshprog : o->tcs;
         LOG_LIMIT(
             16,
             "vulkan: a mesh draw skipped: its %s program at %llx (%u and %u invocations, payload %#x, %u vertices "
@@ -3313,9 +3349,25 @@ static int mesh_shaders(const DsState* ds, DrawShaders* o) {
                                          : "unsupported feature");
         return 0;
     }
+    if (standin) {
+        o->vs = vk_mesh_standin_vertex(o->meshprog);
+        if (!o->vs) {
+            LOG_LIMIT(1, "vulkan: a mesh draw's stand-in vertex program couldn't be made (skipped)\n");
+            return 0;
+        }
+        o->standin = 1;
+    }
     o->prim = o->vs->si.prim_mask;
+    if (standin) {
+        if (o->fs0) g_ms_fs++; else g_ms_nofs++;
+        LOG_LIMIT(4, "vulkan: stand-in mesh key: %u invocations, payload %#x, %u vertices, %u primitives, has_task %d, "
+                     "task program %s, fragment program %s\n",
+                  k->mesh_threads, k->mesh_payload, k->max_vertices, k->max_primitives, (int)k->has_task,
+                  o->tcs ? "yes" : "no", o->fs0 ? "yes" : "no");
+    }
     o->fs0 = (p->on >> 5 & 1)
-                 ? vk_shader_get(ds, p->code[5], 0, ST_FS, 0, 0, 0, 0, o->prim, 0, 0, 0, 0, NULL, NULL, 0, 0, 0, 0)
+                 ? vk_shader_get(ds, p->code[5], 0, ST_FS, 0, 0, 0, 0, o->prim, 0, 0, 0, 0, NULL, NULL, 0, 0, 0,
+                                 o->standin ? 0x40000000u : 0)
                  : NULL;
     if (o->fs0 && !o->fs0->failed && o->fs0->si.reads_primitive_id) {
         /* the mesh translation writes no PrimitiveId, which the fragment program would read undefined */
@@ -3561,7 +3613,9 @@ static int draw_key(const DsState* ds, const DrawShaders* sh, const VkSh* fs, Su
     k->topo_class = topology_class(topology_vk(topology));
     k->tcs = sh->tcs ? sh->tcs->mod : VK_NULL_HANDLE;
     k->tes = sh->tes ? sh->tes->mod : VK_NULL_HANDLE;
-    if (sh->mesh) { /* no input assembly: the mesh program's triangles, and no vertex input (it reads none) */
+    if (sh->mesh && !sh->standin) { /* no input assembly: the mesh program's triangles, and no vertex input (it reads
+                                       none). The stand-in's vertex program draws triangles from the record buffer, with
+                                       no vertex input either */
         k->topo_class = 0;
         k->mesh = 1u | (vs->si.mesh.threads % 32 ? 0 : PIPE_MESH_WHOLE(ST_MS)) |
                   (sh->tcs && !(sh->tcs->si.mesh.threads % 32) ? PIPE_MESH_WHOLE(ST_TS) : 0);
@@ -4116,6 +4170,166 @@ static int mesh_indirect(const DrawCall* dc, VkBuffer* buf, u64* off) {
     g_mesh_first_off = *off + align;
     return 1;
 }
+/* An Ounce's mesh draw where the device has no VK_EXT_mesh_shader: the task program's dispatch, then the mesh
+   program's, each writing the records the draw's vertex program reads. The records are allocated from this frame's
+   output ring, the corners the mesh programs write adding themselves to the draw's vertex count (MS_SCRATCH_DRAW).
+   Returns 0 when the draw can't be stood in for */
+#define MS_RECORD_WORDS_MAX (1u << 16) /* 256 KiB of records for one draw: a bigger one loses the triangles past it */
+typedef struct {
+    VkBuffer rec, scratch;
+    u64 rec_off, rec_bytes, scratch_off, scratch_bytes;
+    VkPipeline mspipe, tspipe;
+    u32 cap_words;
+} MsDraw;
+static int ms_begin(const DrawCall* dc, const DrawShaders* sh, MsDraw* m) {
+    const ShMesh* mk = &sh->meshprog->si.mesh;
+    /* A task program gives the draw its task workgroups and a payload for each; a mesh program alone gives it the
+       groups themselves, and no payload at all (the translator keeps none) */
+    int has_task = sh->tcs != NULL;
+    u32 payload = has_task ? mk->payload / 4u : 0;
+    if (has_task && !payload) return 0;
+    long ntask = dc->indirect ? (long)dc->draw_count : (long)dc->count;
+    if (ntask <= 0) ntask = 1;
+    /* the scratch holds a payload for each task workgroup (MS_GROUPS_MAX at most), and the draws of a frame ask for
+       a few: a draw that declares more keeps the groups it has room for (its records lose the rest) */
+    if (ntask > (long)MS_GROUPS_MAX) {
+        LOG_LIMIT(1, "vulkan: a mesh draw of %ld task workgroups is past the stand-in's %u (skipped)\n", ntask,
+                  MS_GROUPS_MAX);
+        return 0;
+    }
+    memset(m, 0, sizeof *m);
+    m->mspipe = vk_mesh_standin_pipeline(sh->meshprog);
+    m->tspipe = sh->tcs ? vk_mesh_standin_pipeline(sh->tcs) : VK_NULL_HANDLE;
+    if (!m->mspipe || (sh->tcs && !m->tspipe)) return 0;
+    /* the corners: each slot of the record of each triangle's corner, at most MS_RECORD_WORDS_MAX words */
+    u8 gens[33];
+    u32 slots = (u32)shader_mesh_slots(&sh->meshprog->si, gens);
+    u64 worst = (u64)ntask * MS_GROUP_SLOTS * mk->max_primitives * 3u * MS_SLOT_WORDS * (slots ? slots : 1);
+    if (worst > MS_RECORD_WORDS_MAX) worst = MS_RECORD_WORDS_MAX;
+    m->rec_bytes = worst * 4;
+    m->cap_words = (u32)worst;
+    u64 align = vk_stage_align();
+    /* this frame's region (mesh_standin.c), not a slice of the ring for each buffer: a draw never waits for the ring */
+    u8* rp = vk_mesh_standin_region(m->rec_bytes, align, &m->rec, &m->rec_off);
+    if (!rp) return 0;
+    m->scratch_bytes = (MS_SCRATCH_PAYLOADS + (u64)ntask * payload) * 4;
+    u8* p = vk_mesh_standin_region(m->scratch_bytes, align, &m->scratch, &m->scratch_off);
+    if (!p) return 0;
+    memset(p, 0, 32); /* the header: the payloads and counts are written before they are read */
+    u32* w = (u32*)(void*)p;
+    w[MS_SCRATCH_DISPATCH + 1] = 1; /* the 1 of a dispatch's y and z */
+    w[MS_SCRATCH_DISPATCH + 2] = 1;
+    w[MS_SCRATCH_DRAW + 1] = 1; /* the draw's instance count, first vertex and first instance */
+    w[MS_SCRATCH_CAP] = m->cap_words; /* the record buffer's words (the mesh programs' stores stop at its end) */
+    return 1;
+}
+/* the dispatches, and the draw that reads their records: the task pass over the draw's groups, the mesh pass over the
+   slots they launched, and the corner count that the mesh programs wrote */
+static void ms_dispatch(const DrawCall* dc, const DrawShaders* sh, const MsDraw* m, VkDescriptorSet msset,
+                        VkDescriptorSet tset, VkBuffer abuf, u64 aoff, const float pc[32]) {
+    vk_render_end(); /* the dispatches run outside a rendering pass */
+    VkCommandBuffer cb = vk_cmd();
+    u32 mesharrays = sh->meshprog->indexed ? 1u << shader_vk_set(ST_MS) : 0,
+        taskarrays = sh->tcs && sh->tcs->indexed ? 1u << shader_vk_set(ST_TS) : 0;
+    VkPipelineLayout mlayout = vk_mesh_standin_layout(mesharrays), tlayout = vk_mesh_standin_layout(taskarrays);
+    /* the region's words: the header the CPU wrote, and the reads of earlier draws (its slices are the same memory,
+       a frame's worth of them) before these programs write them */
+    index_barrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                  VK_ACCESS_2_HOST_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                  VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                      VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+    /* a mesh program alone has no task pass: the draw's own groups are its workgroups (the record holds the count of
+       an indirect one, {count, 1, 1}) */
+    if (sh->tcs) {
+        rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->tspipe);
+        rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, tlayout, (u32)shader_vk_set(ST_TS), 1, &tset, 0,
+                                  NULL);
+        rec_CmdPushConstants(cb, tlayout, VK_PUSH_STAGES | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(float) * 32, pc);
+        if (dc->indirect)
+            rec_CmdDispatchIndirect(cb, abuf, aoff); /* the record's count of task workgroups, {count, 1, 1} */
+        else
+            rec_CmdDispatch(cb, dc->count, 1, 1);
+        /* the task payloads and the slots they launched, before the mesh programs read them */
+        index_barrier(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+    }
+    rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m->mspipe);
+    rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, mlayout, (u32)shader_vk_set(ST_MS), 1, &msset, 0, NULL);
+    rec_CmdPushConstants(cb, mlayout, VK_PUSH_STAGES | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(float) * 32, pc);
+    if (!sh->tcs) {
+        if (dc->indirect)
+            rec_CmdDispatchIndirect(cb, abuf, aoff);
+        else
+            rec_CmdDispatch(cb, dc->count, 1, 1);
+    } else
+        rec_CmdDispatchIndirect(cb, m->scratch, m->scratch_off + MS_SCRATCH_DISPATCH * 4);
+    /* the records, the corner count and the buffers, before the draw reads them */
+    index_barrier(cb,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                  VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+}
+/* TEMP covered-area meter: the pixels each draw into a target can shade, its viewport (and scissor) clipped to the
+   target, summed per target a frame: several times a target's size a frame is overdraw to cut */
+#define FILL_SLOTS 32
+static struct {
+    u64 gva;
+    u64 draws, px;
+} g_fill[FILL_SLOTS];
+static u64 g_fill_draws, g_fill_over, g_fill_total;
+static u64 fill_area(const DsState* ds, const Surf* t) {
+    u32 x0 = ds->vp.clip_x[0] & 0xffffu, x1 = x0 + (ds->vp.clip_x[0] >> 16);
+    u32 y0 = ds->vp.clip_y[0] & 0xffffu, y1 = y0 + (ds->vp.clip_y[0] >> 16);
+    if (ds->vp.scissor_on & 1u) {
+        u32 sx0 = ds->vp.scissor_x[0] & 0xffffu, sx1 = ds->vp.scissor_x[0] >> 16;
+        u32 sy0 = ds->vp.scissor_y[0] & 0xffffu, sy1 = ds->vp.scissor_y[0] >> 16;
+        if (sx0 > x0) x0 = sx0;
+        if (sx1 < x1) x1 = sx1;
+        if (sy0 > y0) y0 = sy0;
+        if (sy1 < y1) y1 = sy1;
+    }
+    if (x1 > t->w) x1 = t->w;
+    if (y1 > t->h) y1 = t->h;
+    return x1 > x0 && y1 > y0 ? (u64)(x1 - x0) * (y1 - y0) : 0;
+}
+static void fill_note(u64 gva, u64 px) {
+    g_fill_draws++;
+    g_fill_total += px;
+    if (!gva) return;
+    for (int i = 0; i < FILL_SLOTS; i++)
+        if (g_fill[i].gva == gva) {
+            g_fill[i].draws++;
+            g_fill[i].px += px;
+            return;
+        }
+    for (int i = 0; i < FILL_SLOTS; i++)
+        if (!g_fill[i].gva) {
+            g_fill[i].gva = gva;
+            g_fill[i].draws = 1;
+            g_fill[i].px = px;
+            return;
+        }
+    g_fill_over++;
+}
+void vk_ms_fill_report(void) {
+    static int reports;
+    if (g_fill_draws < 30 || reports >= 3) {
+        memset(g_fill, 0, sizeof g_fill);
+        g_fill_draws = g_fill_over = g_fill_total = 0;
+        return;
+    }
+    reports++;
+    for (int i = 0; i < FILL_SLOTS; i++)
+        if (g_fill[i].gva)
+            LOG("fill: %llx %llu draws %llu Kpx covered\n", (unsigned long long)g_fill[i].gva,
+                (unsigned long long)g_fill[i].draws, (unsigned long long)(g_fill[i].px / 1000));
+    LOG("fill: %llu draws, %llu Kpx covered in all this frame\n", (unsigned long long)g_fill_draws,
+        (unsigned long long)(g_fill_total / 1000));
+    memset(g_fill, 0, sizeof g_fill);
+    g_fill_draws = g_fill_over = g_fill_total = 0;
+}
 /* An indirect draw's arguments, and its count: guest memory as buffers the GPU reads (vk_buf_get), which hold a
    compute program's or an earlier draw's results where they are. 0 when they can't be had or drawn here */
 static int indirect_args(const DrawCall* dc, int indexed, VkBuffer* abuf, u64* aoff, VkBuffer* cbuf, u64* coff) {
@@ -4351,9 +4565,10 @@ static void render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o, con
     if (mesh) {
         g_vk_mesh_draws++;
         /* an indirect one of one record of two words (mesh_indirect), not the 3D form's x y z or a multi-draw's */
+        /* the stand-in has limits of its own (ms_begin) */
         if ((dc->indirect && (dc->stride != 8 || dc->indirect_count || dc->draw_count > 1)) ||
-            count > g_vk.mesh_groups_max) {
-            if (g_vk.has_mesh)
+            (!g_vk.has_mesh_standin && count > g_vk.mesh_groups_max)) {
+            if (g_vk.has_mesh || g_vk.has_mesh_standin)
                 LOG_LIMIT(1, "vulkan: %s (skipped)\n",
                           dc->indirect ? "an indirect mesh draw of the 3D form, or of several records"
                                        : "a mesh draw of more workgroups than this GPU launches");
@@ -4964,6 +5179,20 @@ retry:
             return;
         }
     }
+    if (n && rt[0]) fill_note(rt[0]->gva, fill_area(ds, rt[0]));
+    /* TEMP diagnostic: where a mesh draw's stand-in renders (its color target), against the scene buffer the final
+       composite reads */
+    if (mesh && sh.standin)
+        LOG_LIMIT(4, "standin target: color slot 0 at %llx, %ux%u, %u color slots\n",
+                  (unsigned long long)(n && rt[0] ? rt[0]->gva : 0), n && rt[0] ? rt[0]->w : 0, n && rt[0] ? rt[0]->h : 0,
+                  n);
+    /* TEMP diagnostic: the 6-index draw that writes the presented frame — what its fragment program samples */
+    if (fs && indexed && count == 6 && !dc->indirect) {
+        for (int i = 0; i < fs->si.ntex && i < 16; i++)
+            if (res[i].have && res[i].t)
+                LOG_LIMIT(24, "composite: slot %d reads the target at %llx, %ux%u\n", i,
+                          (unsigned long long)res[i].t->gva, res[i].t->w, res[i].t->h);
+    }
     int alias = vk_draw_storage_any(&storage) ? vk_buf_draw_has_alias(&storage) : 0;
     if (alias < 0) {
         g_vk_skipped++;
@@ -4975,6 +5204,7 @@ retry:
     }
     if (late_depth && !vk_depth_shadow_reserve(zt, &g_capture_draw.shadow)) {
         vk_depth_shadow_cancel();
+        LOG_LIMIT(1, "skip: late depth shadow reserve\n");
         g_vk_skipped++;
         return;
     }
@@ -5015,6 +5245,7 @@ retry:
     if (xfb_on && !g_vk.has_xfb &&
         !xfb_bind(ds, o, vs, indexed, dc->indirect != 0, topology, first, count, base_instance, instances,
                   &xfb_stores)) {
+        LOG_LIMIT(1, "skip: xfb bind\n");
         g_vk_skipped++;
         return;
     }
@@ -5022,8 +5253,28 @@ retry:
     g_predraw.probe = !predraw_refused && !g_predraw.phase && !capture && !texture && !mesh && !programmable_blend && !late_depth &&
                       !xfb_on && predraw_enabled();
     if (!g_predraw.phase) g_predraw.n = g_predraw.in_place = 0; /* the two draws keep what the probe found */
+    /* the stand-in's buffers, which the sets below bind (mesh_standin.h) */
+    MsDraw ms;
+    memset(&ms, 0, sizeof ms);
+    if (mesh && sh.standin && !ms_begin(dc, &sh, &ms)) {
+        g_ms_skips++;
+        draw_images_discard(&images);
+        g_vk_skipped++;
+        return;
+    }
+    if (mesh && sh.standin) {
+        g_ms_begun++;
+        g_ms_on = 1;
+        g_ms_rec.buf = ms.rec;
+        g_ms_rec.off = ms.rec_off;
+        g_ms_rec.size = ms.rec_bytes;
+        g_ms_scratch.buf = ms.scratch;
+        g_ms_scratch.off = ms.scratch_off;
+        g_ms_scratch.size = ms.scratch_bytes;
+    }
     VkDescriptorSet vset =
-        stage_set(ds, vs_bind, vs, rt, zt, n, &zt_ro, NULL, NULL, NULL, &storage, &images, NULL, &xfb_stores);
+        stage_set(ds, vs_bind, mesh && sh.standin ? sh.meshprog : vs, rt, zt, n, &zt_ro, NULL, NULL, NULL, &storage,
+                  &images, NULL, &xfb_stores);
     VkDescriptorSet fset = fs ? stage_set(ds, 4, fs, rt, zt, n, &zt_ro, &fb, scaled, res, &storage, &images,
                                           screen.slots ? &screen : NULL, NULL)
                               : VK_NULL_HANDLE;
@@ -5039,6 +5290,7 @@ retry:
                             &images, NULL, NULL);
         if (!bset[b]) bset_ok = 0;
     }
+    g_ms_on = 0;
     if (!vset || (fs && !fset) || !bset_ok) {
         draw_images_discard(&images);
         if (late_depth) vk_depth_shadow_cancel();
@@ -5048,6 +5300,7 @@ retry:
             g_draw.sh.vs = NULL;
             goto retry;
         }
+        LOG_LIMIT(1, "skip: draw sets or images missing\n");
         g_vk_skipped++;
         return;
     }
@@ -5140,6 +5393,7 @@ retry:
                       topology == 7 ? "quads" : "8-bit indices or another restart index than Vulkan's");
             draw_images_discard(&images);
             if (late_depth) vk_depth_shadow_cancel();
+            LOG_LIMIT(1, "skip: index conversion\n");
             g_vk_skipped++;
             return;
         }
@@ -5215,6 +5469,7 @@ retry:
         if (!vk_buf_copy_writable(a, (u32)size, &xbuf[i], &xoff[i], 1)) {
             draw_images_discard(&images);
             if (late_depth) vk_depth_shadow_cancel();
+            LOG_LIMIT(1, "skip: xfb buffer copy\n");
             g_vk_skipped++;
             return;
         }
@@ -5263,6 +5518,7 @@ retry:
     if (!pipe) {
         draw_images_discard(&images);
         if (late_depth) vk_depth_shadow_cancel();
+        LOG_LIMIT(1, "skip: no pipeline\n");
         g_vk_skipped++;
         return;
     }
@@ -5272,6 +5528,7 @@ retry:
         draw_images_discard(&images);
         if (late_depth) vk_depth_shadow_cancel();
         if (++retries < 4) goto retry;
+        LOG_LIMIT(1, "skip: setup frame moved\n");
         g_vk_skipped++;
         return;
     }
@@ -5344,10 +5601,21 @@ retry:
             actual.range != g_capture_draw.shadow.range) {
             vk_depth_shadow_cancel();
             draw_images_discard(&images);
+            LOG_LIMIT(1, "skip: late depth shadow prepare\n");
             g_vk_skipped++;
             return;
         }
         zt_ro = 1;
+    }
+    /* the stand-in's dispatches, before the pass this draw opens and before the draw that reads their records */
+    if (mesh && sh.standin) {
+        float mpc[32] = {0};
+        u32 msfirst = first, msflags = dc->indirect ? SH_PUSH_GPU_MESH_FIRST : 0, cap = ms.cap_words;
+        memcpy(&mpc[0], &msfirst, sizeof msfirst);
+        memcpy(&mpc[2], &msflags, sizeof msflags);
+        memcpy(&mpc[26], &cap, sizeof cap);
+        mpc[1] = ds->dyn.depth_mode || (g_vk.dyn_pr & VK_DYN_PR_DEPTH_RANGE) ? 0.0f : 1.0f;
+        ms_dispatch(dc, &sh, &ms, vset, bset[0], abuf, aoff, mpc);
     }
     int programmable_pass = 1;
     if (programmable_blend) {
@@ -5631,6 +5899,38 @@ retry:
     /* the whole block: a Maxwell fragment program declares every member up to the capture's at byte 112
        (spirv_translate.c), and with descriptor heaps the validation layer wants each declared member pushed */
     rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, sizeof pc, pc);
+
+    /* TEMP diagnostic: the scene's own draw (30 indices into the composite's source), once a phase: what it reads */
+    if (indexed && count == 30 && !dc->indirect && n && rt[0] && rt[0]->gva == 0x44ecd0000ull) {
+        u32 ix[6];
+        for (u32 k = 0; k < 6; k++)
+            ix[k] = ds->index.addr ? (isz == 2 ? (gmem_r32(ds->index.addr + (u64)(first + k) * 2) & 0xffffu)
+                                              : gmem_r32(ds->index.addr + (u64)(first + k) * isz))
+                                   : 0;
+        if (fs && fs->si.ngbuf && storage.b[4][0].addr) {
+            u32 w[8];
+            for (u32 k = 0; k < 8; k++) w[k] = gmem_r32(storage.b[4][0].addr + 4 * k);
+            LOG_LIMIT(10, "scene draw block: %08x %08x %08x %08x %08x %08x %08x %08x\n", w[0], w[1], w[2], w[3], w[4],
+                      w[5], w[6], w[7]);
+        }
+        for (int i = 0; fs && i < fs->si.ngbuf && i < 6; i++)
+            LOG_LIMIT(12, "scene draw buffer %d: %llx %u bytes\n", i, (unsigned long long)storage.b[4][i].addr,
+                      storage.b[4][i].size);
+        for (int i = 0; fs && i < fs->si.ntex && i < 6; i++)
+            LOG_LIMIT(12, "scene draw texture %d: %s at %llx %ux%u\n", i, res[i].have && res[i].t ? "target" : "none",
+                      res[i].have && res[i].t ? (unsigned long long)res[i].t->gva : 0,
+                      res[i].have && res[i].t ? res[i].t->w : 0, res[i].have && res[i].t ? res[i].t->h : 0);
+        LOG_LIMIT(6, "scene draw: count %u first %u fmt %u indices %u %u %u %u %u %u | vbuf0 %llx %llu vbuf1 %llx | "
+                     "depth test %u write %u cmp %u mode %u | vp scale %f %f %f translate %f %f %f clip %#x %#x | "
+                     "pc %#x %#x %#x %#x\n",
+                  count, first, ifmt, ix[0], ix[1], ix[2], ix[3], ix[4], ix[5],
+                  (unsigned long long)ds->vbuf.addr[0], (unsigned long long)ds->vbuf.size[0],
+                  (unsigned long long)ds->vbuf.addr[1], ds->dyn.depth_test, ds->dyn.depth_write, ds->dyn.depth_cmp,
+                  ds->dyn.depth_mode, ds->vp.scale[0][0], ds->vp.scale[0][1], ds->vp.scale[0][2], ds->vp.translate[0][0],
+                  ds->vp.translate[0][1], ds->vp.translate[0][2], ds->vp.clip_x[0], ds->vp.clip_y[0],
+                  ((u32*)pc)[0], ((u32*)pc)[1], ((u32*)pc)[2], ((u32*)pc)[3]);
+    }
+
     if (texture) {
         Surf* source = fres[0].t;
         if (!source || !rt[0]) {
@@ -5686,7 +5986,10 @@ retry:
     const int zoned = 0;
 #endif
     pred_begin(cb, o->pred);
-    if (mesh && dc->indirect)
+    if (mesh && sh.standin)
+        /* the records the mesh programs wrote, as the draw's vertices (mesh_standin.h) */
+        rec_CmdDrawIndirect(cb, 0, ms.scratch, ms.scratch_off + MS_SCRATCH_DRAW * 4, VK_NULL_HANDLE, 0, 1, 16);
+    else if (mesh && dc->indirect)
         rec_CmdDrawMeshTasksIndirect(cb, abuf, aoff);
     else if (mesh)
         rec_CmdDrawMeshTasks(cb, count);

@@ -1590,7 +1590,9 @@ int vk_surf_publish(Surf* s) {
     VkCommandBuffer cb;
     if (!size || (s->gva >> 63)) return 0;
     if (!s->bl) {
-        if (!surf_publishable(s)) return 0;
+        if (!surf_publishable(s)) {
+            return 0;
+        }
         size = rt_bytes(s);
     }
     vk_render_end();
@@ -1608,7 +1610,13 @@ int vk_surf_publish(Surf* s) {
     /* straight into the buffer that becomes the span's owner, as the copy engine's destinations go (dma.c): the bytes
        the GPU owns there are copied on the GPU, and only the CPU's cross the bus, once. Staged in host memory, the span
        went out and came back several times, 12 to 14 MB a frame in one game */
-    if (!vk_guest_read_device(s->gva, size, r->buf, 0)) {
+    /* A block linear target whose guest layout is the whole span (flush_bytes gave rt_bytes) that the CPU did not write
+       to: the readback below writes every one of those bytes, so copying guest memory in first is a whole image of work
+       thrown away, the picture before the picture. It was 0.95 of the 1.67 ms a frame that a publish cost. */
+    u64 row = (u64)guest_w(s) * s->f.bpp;
+    int covers_all = s->bl && !surf_volume(s) && kept == 0 &&
+                     bl_size((u32)row, guest_h(s), s->bh) == row * guest_h(s);
+    if (!covers_all && !vk_guest_read_device(s->gva, size, r->buf, 0)) {
         vk_own_res_unref(r);
         return 0;
     }

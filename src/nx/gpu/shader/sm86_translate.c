@@ -15,6 +15,7 @@
 #include "nx/gpu/shader/translator.h"
 #include "nx/gpu/shader/write_log.h"
 #include "nx/gpu/shader/minmax_spirv.h"
+#include "nx/gpu/mesh_standin.h"
 #include "common/utilities/spirv_emit.h"
 #include "common/utilities/bits.h"
 #include <stdarg.h>
@@ -96,6 +97,8 @@ typedef struct {
     /* a task or mesh program's ISBE (isbe_var): a mesh program's attribute area and map (Workgroup), a task
        payload (TaskPayloadWorkgroupEXT), their words, and LocalInvocationIndex */
     u32 isbe_attr, isbe_map, payload, isbe_attr_words, isbe_map_words, payload_words, local_index;
+    /* the stand-in's scratch and record buffers (mesh_standin.h), and their storage pointer types */
+    u32 scratch, scratch_ptr, record, record_ptr;
     u32 mesh_first;                    /* the uniform buffer of an indirect mesh draw's first group (workgroup_index) */
     u32 vertex_words, primitive_words; /* the output words of a vertex and of a primitive (omap_words) */
     u32 prim_attr[32];                 /* a mesh program's per-primitive generic outputs */
@@ -599,7 +602,7 @@ static u32 input_var(Ctx* c, u32 i) {
             type = c->si->attr_sint_mask & (1u << i) ? spv_emit_type_vec4(&c->e, c->t_i32) : c->t_v4u;
         c->in_attr[i] = spv_emit_input_vec4(&c->e, type, i, interpolation);
         add_interface(c, c->in_attr[i]);
-        if (per_primitive) { /* a mesh program's output per primitive */
+        if (per_primitive && !c->si->prim_flat) { /* a mesh program's output per primitive */
             mesh_capability(c);
             spv_emit_decorate(&c->e, c->in_attr[i], SPV_DECORATION_PER_PRIMITIVE_EXT, NULL, 0);
         }
@@ -1734,9 +1737,7 @@ static u32 map_var(Ctx* c) { return isbe_var(c, &c->isbe_map, SPV_STORAGE_WORKGR
 /* The workgroup index that ISBERD.ATTR [RZ+0x0] reads: the vertex ID of the hardware's point draw for a task
    program, or a mesh program without one, which counts from the draw's first group (the push constant's x, as bits).
    A mesh program after a task program reads its index in its task's launch */
-static u32 workgroup_index(Ctx* c) {
-    u32 id = builtin_vec3(c, &c->group_id, SPV_BUILT_IN_WORKGROUP_ID, 0);
-    if (c->stage == ST_MS && c->si->mesh.has_task) return id;
+static u32 mesh_first_group(Ctx* c) {
     /* an indirect draw's first group: the record's, in the uniform buffer at SNX_VKB_RS (SH_PUSH_GPU_MESH_FIRST) */
     if (!c->mesh_first) {
         c->mesh_first = spv_emit_uniform_vec4_array(&c->e, c->t_v4u, c->t_u32, c->t_u32, (u32)shader_vk_set(c->stage),
@@ -1747,11 +1748,65 @@ static u32 workgroup_index(Ctx* c) {
     u32 gpu = spv_emit_binary(
         &c->e, SPV_OP_I_NOT_EQUAL, c->t_bool,
         spv_emit_binary(&c->e, SPV_OP_BITWISE_AND, c->t_u32, flags, cu(c, SH_PUSH_GPU_MESH_FIRST)), c->zero);
-    u32 first = spv_emit_ternary(
+    return spv_emit_ternary(
         &c->e, SPV_OP_SELECT, c->t_u32, gpu,
         spv_emit_uniform_component(&c->e, c->cbuf_ptr, c->mesh_first, c->zero, c->zero, c->zero, c->t_u32),
         to_u(c, push_component(c, 0)));
-    return spv_emit_iadd_u32(&c->e, c->t_u32, id, first);
+}
+static u32 workgroup_index(Ctx* c) {
+    u32 id = builtin_vec3(c, &c->group_id, 26, 0);
+    /* The stand-in dispatches MS_GROUP_SLOTS mesh workgroups for each task workgroup, the nth of them the task's nth
+       (mesh_standin.h): the index in its task's launch is the slot. A mesh program without a task program's first
+       workgroup is the draw's */
+    if (c->stage == ST_MS && c->si->mesh.has_task)
+        return c->si->mesh.standin ? spv_emit_binary(&c->e, SPV_OP_BITWISE_AND, c->t_u32, id, cu(c, MS_GROUP_SLOTS - 1))
+                                  : id;
+    return spv_emit_iadd_u32(&c->e, c->t_u32, id, mesh_first_group(c));
+}
+/* ---- a task or mesh program's stand-in (mesh_standin.h) ---- */
+/* the scratch buffer's words: the task payloads, whose words a task program writes and its mesh programs read, and the
+   counters the dispatches share */
+static u32 ms_scratch(Ctx* c) {
+    if (!c->scratch) {
+        u32 array = spv_emit_type_runtime_array(&c->e, c->t_u32, 4);
+        c->scratch = spv_emit_storage_buffer(&c->e, spv_emit_type_struct_one(&c->e, array),
+                                             (u32)shader_vk_set(c->stage), SNX_VKB_MESHSCRATCH);
+        spv_emit_decorate(&c->e, c->scratch, 23 /* Coherent */, NULL, 0);
+        add_interface(c, c->scratch);
+    }
+    return c->scratch;
+}
+static u32 ms_word(Ctx* c, u32 index) {
+    if (!c->scratch_ptr) c->scratch_ptr = spv_emit_type_storage_pointer(&c->e, c->t_u32);
+    return spv_emit_storage_access_u32(&c->e, c->scratch_ptr, ms_scratch(c), c->zero, index);
+}
+/* the task workgroup whose payload the program reads or writes: a task program's own (the draw's first group counted
+   in), and a mesh program's its launcher's */
+static u32 ms_task_group(Ctx* c) {
+    if (c->stage == ST_TS) return workgroup_index(c);
+    return spv_emit_iadd_u32(&c->e, c->t_u32,
+                             spv_emit_binary(&c->e, SPV_OP_SHIFT_RIGHT_LOGICAL, c->t_u32,
+                                             builtin_vec3(c, &c->group_id, 26, 0), cu(c, 5)),
+                             mesh_first_group(c));
+}
+static u32 ms_payload_index(Ctx* c, u32 word) {
+    u32 base = spv_emit_binary(&c->e, SPV_OP_I_MUL, c->t_u32, ms_task_group(c), cu(c, c->payload_words));
+    return spv_emit_iadd_u32(&c->e, c->t_u32, spv_emit_iadd_u32(&c->e, c->t_u32, base, cu(c, MS_SCRATCH_PAYLOADS)),
+                             word);
+}
+static u32 ms_payload_load(Ctx* c, u32 word) {
+    return spv_emit_load(&c->e, c->t_u32, ms_word(c, ms_payload_index(c, word)));
+}
+static void ms_payload_store(Ctx* c, u32 word, u32 value) {
+    spv_emit_store(&c->e, ms_word(c, ms_payload_index(c, word)), value);
+}
+/* the counts, one for each task workgroup (MS_SCRATCH_GROUPS words from word 4) */
+static u32 ms_group_count(Ctx* c, u32 group) {
+    return spv_emit_load(&c->e, c->t_u32,
+                         ms_word(c, spv_emit_iadd_u32(&c->e, c->t_u32, group, cu(c, MS_SCRATCH_GROUPS))));
+}
+static void ms_group_count_store(Ctx* c, u32 group, u32 value) {
+    spv_emit_store(&c->e, ms_word(c, spv_emit_iadd_u32(&c->e, c->t_u32, group, cu(c, MS_SCRATCH_GROUPS))), value);
 }
 /* ISBERD and ISBEWR (NAK's sm70_encode.rs): the offset register at 24-31, the data register at 32-39 (ISBEWR), the
    immediate offset at 40-55, the size at 74-75 (U8 0, U16 1, B32 2), the access at 76-77 (MAP 0, PATCH 1, PRIM 2,
@@ -1777,12 +1832,16 @@ static void isbe(Ctx* c, const Sm86Insn* in) {
         return;
     }
     if (!write && mesh && m->has_task && attr && !skew && !output && b32) {
-        wr(c, in->dst, isbe_load(c, payload_var(c), SPV_STORAGE_TASK_PAYLOAD, c->payload_words, word));
+        wr(c, in->dst, m->standin ? ms_payload_load(c, word)
+                                  : isbe_load(c, payload_var(c), SPV_STORAGE_TASK_PAYLOAD, c->payload_words, word));
         return;
     }
     u32 data = write ? rd(c, sm86_field(in, 32, 8)) : 0;
     if (write && task && attr && !skew && output && b32) {
-        isbe_store(c, payload_var(c), SPV_STORAGE_TASK_PAYLOAD, c->payload_words, word, data);
+        if (m->standin)
+            ms_payload_store(c, word, data);
+        else
+            isbe_store(c, payload_var(c), SPV_STORAGE_TASK_PAYLOAD, c->payload_words, word, data);
         return;
     }
     if (write && mesh && attr && skew && output && b32 && c->isbe_attr_words) {
@@ -3346,31 +3405,54 @@ static void loop_end(Ctx* c, const MeshLoop* l, u32 i) {
     spv_emit_branch(e, l->header);
     spv_emit_label(e, l->merge);
 }
-/* the words of an output map from base on, a vec4 for each generic it names into its Output array (generic[i], made
-   here, of count elements) at element, and the position's into position: the words k from first on, word k at
+/* the slots of a mesh program's vertex record (mesh_standin.h): MS_SLOT_POSITION for the position, then its per-vertex
+   generics, then its per-primitive ones (ShaderInfo.prim_mask), in increasing order. Returns the count */
+int shader_mesh_slots(const ShaderInfo* si, u8* gens) {
+    int n = 0;
+    if ((si->sph[SM86_OMAP_POSITION >> 5] >> (SM86_OMAP_POSITION & 31)) & 15) gens[n++] = MS_SLOT_POSITION;
+    for (u32 g = 0; g < 32; g++) {
+        u32 bit = SM86_OMAP_GENERIC + 4 * g;
+        if (!((si->sph[bit >> 5] >> (bit & 31)) & 15)) continue;
+        if (si->prim_mask >> g & 1) continue;
+        gens[n++] = (u8)g;
+    }
+    for (u32 g = 0; g < 32; g++)
+        if (si->prim_mask >> g & 1) gens[n++] = (u8)g;
+    return n;
+}
+/* the four components of a slot of an output map from base on, as the words k from *k on read them: word k at
    base + 32 k of the attribute area. A component the map does not name is the 0, 0, 0, 1 of a vertex program's
-   output. Returns the words read */
+   output, and the position's z takes the depth fix of vertex_depth_fix: z becomes (z + w) / 2 when the push
+   constant's y is not 0 */
+static void mesh_slot(Ctx* c, const u32* sph, u32 base, u32 slot, u32* k, u32 v[4]) {
+    SpvEmitter* e = &c->e;
+    u32 area = isbe_var(c, &c->isbe_attr, SPV_STORAGE_WORKGROUP, c->isbe_attr_words);
+    u32 first = slot ? SM86_OMAP_GENERIC + 4 * (slot - 1) : SM86_OMAP_POSITION;
+    for (u32 comp = 0; comp < 4; comp++)
+        if (omap_bit(sph, first + comp)) {
+            u32 index = spv_emit_iadd_u32(e, c->t_u32, base, cu(c, 32 * (*k)++));
+            v[comp] = to_f(c, isbe_load(c, area, SPV_STORAGE_WORKGROUP, c->isbe_attr_words, index));
+        } else
+            v[comp] = cf(c, comp == 3 ? 1.0f : 0.0f);
+    if (!slot) {
+        u32 on = spv_emit_fcompare(e, c->t_bool, 5, push_component(c, 1), cf(c, 0.0f)); /* 5: != */
+        u32 sum = nocontract(c, spv_emit_binary(e, SPV_OP_F_ADD, c->t_f32, v[2], v[3]));
+        v[2] = spv_emit_ternary(e, SPV_OP_SELECT, c->t_f32, on,
+                                nocontract(c, spv_emit_binary(e, SPV_OP_F_MUL, c->t_f32, sum, cf(c, 0.5f))), v[2]);
+    }
+}
+/* the words of an output map from base on, a vec4 for each generic it names into its Output array (generic[i], made
+   here, of count elements) at element, and the position's into position. Returns the words read */
 static u32 mesh_outputs(Ctx* c, const u32* sph, u32 base, u32 element, u32 count, int per_primitive, u32* generic) {
     SpvEmitter* e = &c->e;
-    u32 k = 0, area = isbe_var(c, &c->isbe_attr, SPV_STORAGE_WORKGROUP, c->isbe_attr_words);
-    u32 pointer = spv_emit_type_pointer(e, SPV_STORAGE_OUTPUT, c->t_v4f);
+    u32 k = 0, pointer = spv_emit_type_pointer(e, SPV_STORAGE_OUTPUT, c->t_v4f);
     for (u32 slot = 0; slot < 33; slot++) { /* the position (slot 0), then generic slot - 1 */
         u32 first = slot ? SM86_OMAP_GENERIC + 4 * (slot - 1) : SM86_OMAP_POSITION;
         if (!((sph[first >> 5] >> (first & 31)) & 15)) continue;
         u32 v[4];
-        for (u32 comp = 0; comp < 4; comp++)
-            if (omap_bit(sph, first + comp)) {
-                u32 index = spv_emit_iadd_u32(e, c->t_u32, base, cu(c, 32 * k++));
-                v[comp] = to_f(c, isbe_load(c, area, SPV_STORAGE_WORKGROUP, c->isbe_attr_words, index));
-            } else
-                v[comp] = cf(c, comp == 3 ? 1.0f : 0.0f);
+        mesh_slot(c, sph, base, slot, &k, v);
         u32 var;
         if (!slot) {
-            /* the depth fix of vertex_depth_fix: z becomes (z + w) / 2 when the push constant's y is not 0 */
-            u32 on = spv_emit_fcompare(e, c->t_bool, 5, push_component(c, 1), cf(c, 0.0f)); /* 5: != */
-            u32 sum = nocontract(c, spv_emit_binary(e, SPV_OP_F_ADD, c->t_f32, v[2], v[3]));
-            v[2] = spv_emit_ternary(e, SPV_OP_SELECT, c->t_f32, on,
-                                    nocontract(c, spv_emit_binary(e, SPV_OP_F_MUL, c->t_f32, sum, cf(c, 0.5f))), v[2]);
             if (!c->position) {
                 c->position = spv_emit_interface_variable(e, SPV_STORAGE_OUTPUT, c->t_v4f, c->t_u32, count,
                                                           SPV_BUILT_IN_POSITION, 0, 0);
@@ -3394,6 +3476,58 @@ static u32 mesh_outputs(Ctx* c, const u32* sph, u32 base, u32 element, u32 count
     }
     return k;
 }
+/* the stand-in's record of the corner of a triangle (mesh_standin.h): the corner's slots at record word at *
+   MS_SLOT_WORDS, the position's and the per-vertex generics' from vertex v's attribute area, the per-primitive ones
+   from primitive p's */
+static void mesh_record(Ctx* c, u32 at, u32 v, u32 p) {
+    SpvEmitter* e = &c->e;
+    const ShMesh* m = &c->si->mesh;
+    u8 gens[33];
+    int n = shader_mesh_slots(c->si, gens), nvertex = 0;
+    while (nvertex < n && gens[nvertex] != MS_SLOT_POSITION && !(c->si->prim_mask >> gens[nvertex] & 1)) nvertex++;
+    if (!c->record) {
+        u32 array = spv_emit_type_runtime_array(e, c->t_u32, 4);
+        c->record = spv_emit_storage_buffer(e, spv_emit_type_struct_one(e, array), (u32)shader_vk_set(c->stage),
+                                            SNX_VKB_MESHREC);
+        spv_emit_decorate(e, c->record, 23 /* Coherent */, NULL, 0);
+        add_interface(c, c->record);
+    }
+    if (!c->record_ptr) c->record_ptr = spv_emit_type_storage_pointer(e, c->t_u32);
+    u32 words = spv_emit_binary(e, SPV_OP_I_MUL, c->t_u32, at, cu(c, MS_SLOT_WORDS));
+    u32 groups = (u32)(m->max_vertices + 31) / 32, k = 0;
+    for (int i = 0; i < n; i++) {
+        u32 g = gens[i], v4[4];
+        int per_primitive = i >= nvertex;
+        u32 base;
+        if (!per_primitive) {
+            /* the vertex v's group of 32, at 32 * vertex_words words the group */
+            base = spv_emit_iadd_u32(
+                e, c->t_u32,
+                spv_emit_binary(e, SPV_OP_I_MUL, c->t_u32,
+                                spv_emit_binary(e, SPV_OP_SHIFT_RIGHT_LOGICAL, c->t_u32, v, cu(c, 5)),
+                                cu(c, 32 * c->vertex_words)),
+                spv_emit_binary(e, SPV_OP_BITWISE_AND, c->t_u32, v, cu(c, 31)));
+        } else {
+            base = spv_emit_iadd_u32(
+                e, c->t_u32,
+                spv_emit_binary(e, SPV_OP_I_MUL, c->t_u32,
+                                spv_emit_binary(e, SPV_OP_SHIFT_RIGHT_LOGICAL, c->t_u32, p, cu(c, 5)),
+                                cu(c, 32 * c->primitive_words)),
+                spv_emit_binary(e, SPV_OP_BITWISE_AND, c->t_u32, p, cu(c, 31)));
+            base = spv_emit_iadd_u32(e, c->t_u32, base, cu(c, 32 * c->vertex_words * groups));
+        }
+        u32 kk = per_primitive ? 0 : k; /* each area's words from its own start */
+        mesh_slot(c, per_primitive ? m->prim_sph : c->sph, base, g == MS_SLOT_POSITION ? 0 : (u32)g + 1, &kk, v4);
+        if (!per_primitive) k = kk;
+        for (u32 comp = 0; comp < 4; comp++)
+            spv_emit_store(
+                e,
+                spv_emit_storage_access_u32(e, c->record_ptr, c->record, c->zero,
+                                            spv_emit_iadd_u32(e, c->t_u32, words,
+                                                              cu(c, MS_SLOT_WORDS * (u32)i + comp))),
+                to_u(c, v4[comp]));
+    }
+}
 /* A task or mesh program's entry point: the counts that the program writes start at 0, then the program's body (the
    function body), a workgroup barrier, and what the hardware does with the ISBE after the program:
    - a task program launches the count of mesh groups at payload byte 4 (x only, as the hardware launches one list
@@ -3405,6 +3539,7 @@ static u32 mesh_outputs(Ctx* c, const u32* sph, u32 base, u32 element, u32 count
 static u32 mesh_entry(Ctx* c, u32 body) {
     SpvEmitter* e = &c->e;
     const ShMesh* m = &c->si->mesh;
+    int standin = m->standin != 0;
     u32 fn = spv_emit_id(e);
     spv_emit_function_void(e, c->t_void, fn, spv_emit_type_function_void(e, c->t_void));
     spv_emit_label(e, spv_emit_id(e));
@@ -3412,14 +3547,31 @@ static u32 mesh_entry(Ctx* c, u32 body) {
     if (c->stage == ST_MS) loop.counter = spv_emit_function_variable(e, spv_emit_type_function_pointer(e, c->t_u32));
     loop.step = cu(c, m->threads);
     u32 invocation = builtin_u32(c, &c->local_index, SPV_BUILT_IN_LOCAL_INVOCATION_INDEX);
+    if (standin && c->stage == ST_MS && m->has_task) {
+        /* a slot past the groups its task launched does nothing (mesh_standin.h). The count is the task program's,
+           from the dispatch before this one. A mesh program alone has no such count: every group it is launched with
+           is one of the draw's */
+        u32 local = spv_emit_binary(e, SPV_OP_BITWISE_AND, c->t_u32, builtin_vec3(c, &c->group_id, 26, 0),
+                                    cu(c, MS_GROUP_SLOTS - 1));
+        u32 active = spv_emit_binary(e, SPV_OP_U_LESS_THAN, c->t_bool, local, ms_group_count(c, ms_task_group(c)));
+        u32 dead = spv_emit_id(e), live = spv_emit_id(e);
+        spv_emit_selection_merge(e, live);
+        spv_emit_branch_conditional(e, active, live, dead);
+        spv_emit_label(e, dead);
+        spv_emit_return(e);
+        spv_emit_label(e, live);
+    }
     u32 first = spv_emit_binary(e, SPV_OP_I_EQUAL, c->t_bool, invocation, c->zero);
     u32 then = spv_emit_id(e), merge = spv_emit_id(e);
     spv_emit_selection_merge(e, merge);
     spv_emit_branch_conditional(e, first, then, merge);
     spv_emit_label(e, then);
-    if (c->stage == ST_TS)
-        spv_emit_store(e, isbe_ptr(c, payload_var(c), SPV_STORAGE_TASK_PAYLOAD, cu(c, 1)), c->zero);
-    else
+    if (c->stage == ST_TS) {
+        if (standin)
+            ms_payload_store(c, cu(c, 1), c->zero);
+        else
+            spv_emit_store(e, isbe_ptr(c, payload_var(c), SPV_STORAGE_TASK_PAYLOAD, cu(c, 1)), c->zero);
+    } else
         spv_emit_store(e, isbe_ptr(c, map_var(c), SPV_STORAGE_WORKGROUP, cu(c, 3)), c->zero);
     spv_emit_branch(e, merge);
     spv_emit_label(e, merge);
@@ -3427,18 +3579,82 @@ static u32 mesh_entry(Ctx* c, u32 body) {
     SPV(e, SPV_OP_FUNCTION_CALL, c->t_void, body);
     spv_emit_control_barrier(e, c->t_u32);
     if (c->stage == ST_TS) {
-        u32 count = spv_emit_load(e, c->t_u32, isbe_ptr(c, payload_var(c), SPV_STORAGE_TASK_PAYLOAD, cu(c, 1)));
+        u32 count = standin ? ms_payload_load(c, cu(c, 1))
+                            : spv_emit_load(e, c->t_u32,
+                                            isbe_ptr(c, payload_var(c), SPV_STORAGE_TASK_PAYLOAD, cu(c, 1)));
         /* within the device's limit: a count past it is undefined behavior, which can hang the GPU */
         if (g_shader_mesh_tasks_max)
             count = spv_emit_glsl_binary(e, c->t_u32, c->glsl, SPV_GLSL_U_MIN, count, cu(c, g_shader_mesh_tasks_max));
-        SPV_VOID(e, SPV_OP_EMIT_MESH_TASKS_EXT, count, cu(c, 1), cu(c, 1), payload_var(c));
+        if (!standin) {
+            SPV_VOID(e, SPV_OP_EMIT_MESH_TASKS_EXT, count, cu(c, 1), cu(c, 1), payload_var(c));
+            spv_emit_function_end(e);
+            return fn;
+        }
+        /* the stand-in: the count launches that many slots of MS_GROUP_SLOTS, which the mesh dispatch takes from the
+           scratch buffer's dispatch count (mesh_standin.h) */
+        count = spv_emit_glsl_binary(e, c->t_u32, c->glsl, SPV_GLSL_U_MIN, count, cu(c, MS_GROUP_SLOTS));
+        u32 one = spv_emit_binary(e, SPV_OP_I_EQUAL, c->t_bool, invocation, c->zero);
+        u32 write = spv_emit_id(e), done = spv_emit_id(e);
+        spv_emit_selection_merge(e, done);
+        spv_emit_branch_conditional(e, one, write, done);
+        spv_emit_label(e, write);
+        ms_group_count_store(c, ms_task_group(c), count);
+        /* one block of MS_GROUP_SLOTS slots for each task workgroup, whatever it launched: the slot whose index in its
+           task's launch is past the count does nothing (the dispatch's slot g is task g / MS_GROUP_SLOTS's) */
+        spv_emit_atomic_u32(e, c->t_u32, SPV_OP_ATOMIC_I_ADD, ms_word(c, cu(c, MS_SCRATCH_DISPATCH)),
+                            cu(c, MS_GROUP_SLOTS));
+        spv_emit_branch(e, done);
+        spv_emit_label(e, done);
+        spv_emit_return(e);
         spv_emit_function_end(e);
         return fn;
     }
     u32 map = map_var(c);
     u32 written = spv_emit_load(e, c->t_u32, isbe_ptr(c, map, SPV_STORAGE_WORKGROUP, cu(c, 3)));
     u32 primitives = spv_emit_glsl_binary(e, c->t_u32, c->glsl, SPV_GLSL_U_MIN, written, cu(c, m->max_primitives));
-    SPV_VOID(e, SPV_OP_SET_MESH_OUTPUTS_EXT, cu(c, m->max_vertices), primitives);
+    if (!standin) SPV_VOID(e, SPV_OP_SET_MESH_OUTPUTS_EXT, cu(c, m->max_vertices), primitives);
+    if (standin) {
+        /* the corners this workgroup's triangles take, allocated in the record buffer (mesh_standin.h) */
+        u32 corners = spv_emit_binary(e, SPV_OP_I_MUL, c->t_u32, primitives, cu(c, 3));
+        u32 slot = spv_emit_workgroup_variable(e, spv_emit_type_pointer(e, SPV_STORAGE_WORKGROUP, c->t_u32));
+        add_interface(c, slot);
+        u32 zero = spv_emit_binary(e, SPV_OP_I_EQUAL, c->t_bool, invocation, c->zero);
+        u32 allocate = spv_emit_id(e), allocated = spv_emit_id(e);
+        spv_emit_selection_merge(e, allocated);
+        spv_emit_branch_conditional(e, zero, allocate, allocated);
+        spv_emit_label(e, allocate);
+        spv_emit_store(e, slot,
+                       spv_emit_atomic_u32(e, c->t_u32, SPV_OP_ATOMIC_I_ADD, ms_word(c, cu(c, MS_SCRATCH_DRAW)),
+                                           corners));
+        spv_emit_branch(e, allocated);
+        spv_emit_label(e, allocated);
+        spv_emit_control_barrier(e, c->t_u32);
+        u32 base = spv_emit_load(e, c->t_u32, slot);
+        /* the record buffer's end: the corners of a draw past it are dropped (ms_begin's cap), so that a store never
+           lands past the buffer */
+        u32 cap = spv_emit_load(e, c->t_u32, ms_word(c, cu(c, MS_SCRATCH_CAP)));
+        u32 over = spv_emit_binary(e, SPV_OP_U_LESS_THAN, c->t_bool, cap, corners); /* corners > cap */
+        u32 room = spv_emit_ternary(e, SPV_OP_SELECT, c->t_u32, over, c->zero,
+                                    spv_emit_binary(e, SPV_OP_I_SUB, c->t_u32, cap, corners));
+        base = spv_emit_glsl_binary(e, c->t_u32, c->glsl, SPV_GLSL_U_MIN, base, room);
+        u32 p = loop_begin(c, &loop, invocation, primitives);
+        u32 at = spv_emit_iadd_u32(e, c->t_u32, spv_emit_binary(e, SPV_OP_I_MUL, c->t_u32, p, cu(c, 3)), cu(c, 4)),
+            index[3];
+        for (u32 k = 0; k < 3; k++)
+            index[k] = spv_emit_glsl_binary(
+                e, c->t_u32, c->glsl, SPV_GLSL_U_MIN,
+                isbe_load(c, map, SPV_STORAGE_WORKGROUP, c->isbe_map_words,
+                          spv_emit_iadd_u32(e, c->t_u32, at, cu(c, k))),
+                cu(c, m->max_vertices - 1));
+        u32 corner = spv_emit_iadd_u32(e, c->t_u32, base, spv_emit_binary(e, SPV_OP_I_MUL, c->t_u32, p, cu(c, 3)));
+        for (u32 k = 0; k < 3; k++)
+            mesh_record(c, spv_emit_iadd_u32(e, c->t_u32, corner, cu(c, k)), index[k], p);
+        loop_end(c, &loop, p);
+        spv_emit_return(e);
+        spv_emit_function_end(e);
+        return fn;
+    }
+    SPV_VOID(e, 5295 /* OpSetMeshOutputsEXT */, cu(c, m->max_vertices), primitives);
     /* the vertices */
     if (c->vertex_words) {
         u32 v = loop_begin(c, &loop, invocation, cu(c, m->max_vertices));
@@ -4851,7 +5067,9 @@ static void emit_insn(Ctx* c, const Sm86Insn* in) {
         case SM86_SUST_P:
         case SM86_SURED:
         case SM86_SUATOM: surface(c, in); return;
-        case SM86_HMMA: hmma(c, in); return;
+        case SM86_HMMA:
+            hmma(c, in);
+            return;
         case SM86_LDSM: ldsm(c, in); return;
         case SM86_MOVM: movm(c, in); return;
         case SM86_KILL:
@@ -6213,18 +6431,18 @@ u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, Sha
         int mesh = stage == ST_TS || stage == ST_MS;
         if (!c->failed && mesh) {
             /* the program is the body of an entry point of its own */
-            mesh_capability(c);
+            if (!si->mesh.standin) mesh_capability(c);
             fn = mesh_entry(c, fn);
             spv_emit_local_size(e, fn, si->mesh.threads, 1, 1);
-            if (stage == ST_MS) {
+            if (stage == ST_MS && !si->mesh.standin) {
                 spv_emit_execution_mode(e, fn, SPV_MODE_OUTPUT_VERTICES, 1, si->mesh.max_vertices);
                 spv_emit_execution_mode(e, fn, SPV_MODE_OUTPUT_PRIMITIVES_EXT, 1, si->mesh.max_primitives);
                 spv_emit_execution_mode(e, fn, SPV_MODE_OUTPUT_TRIANGLES_EXT, 0, 0);
             }
         }
         if (!c->failed) {
-            SpvShaderStage model = stage == ST_TS   ? SPV_STAGE_TASK
-                                   : stage == ST_MS ? SPV_STAGE_MESH
+            SpvShaderStage model = stage == ST_TS ? (si->mesh.standin ? SPV_STAGE_COMPUTE : SPV_STAGE_TASK)
+                                   : stage == ST_MS ? (si->mesh.standin ? SPV_STAGE_COMPUTE : SPV_STAGE_MESH)
                                                     : (SpvShaderStage)stage;
             spv_emit_entry_str(e, model, fn, "main", c->interfaces, c->ninterfaces);
             if (stage == ST_FS) spv_emit_fragment_origin_upper_left(e, fn);

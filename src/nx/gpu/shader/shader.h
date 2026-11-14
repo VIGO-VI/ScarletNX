@@ -116,7 +116,8 @@ typedef struct {
     u16 payload;                      /* the task payload's bytes, its 16-byte header included (0x5a) */
     u16 max_vertices, max_primitives; /* a mesh program's (0x60, 0x62) */
     u8 has_task, primitive_vertices;  /* a mesh program's: after a task program (0x5e), and 3 (0x5f) */
-    u16 reserved;                     /* 0 */
+    u8 standin;                       /* key: the program is its compute stand-in (a device without VK_EXT_mesh_shader) */
+    u8 reserved;                      /* 0 */
     u32 prim_sph[20];                 /* the per-primitive SPH's first 80 bytes (0x64, 0x68), all 0 for none */
 } ShMesh;
 /* A program's key state (set by the renderer before translating) and what translation found. The corpus stores it
@@ -262,7 +263,9 @@ typedef struct {
     u8 tex_query_hint[SH_MAXTEX];
     u64 tex_query_mask;
     ShMesh mesh; /* key (task and mesh programs) */
-    /* the generics that go to the fragment program per primitive: of a mesh program, the per-primitive outputs that
+    /* FS key: an Ounce mesh draw's stand-in (mesh_standin.h) feeds the generics its mesh program writes per primitive
+       flat, as a vertex program's outputs: the same interpolation, without the PerPrimitiveEXT a mesh program's are */
+    int prim_flat;    /* the generics that go to the fragment program per primitive: of a mesh program, the per-primitive outputs that
        translation found (in out_mask too); and key (fragment programs), the inputs that the draw's mesh program
        writes per primitive, which the module declares PerPrimitiveEXT */
     u32 prim_mask;
@@ -407,7 +410,16 @@ static inline void shader_query_hint_unpack(const u32 words[SH_QUERY_WORDS], u8 
 #define SNX_VKB_IMGBUF   (SNX_VKB_ROOT + 1)      /* 8 buffer images (compute, vertex, fragment) */
 #define SNX_VKB_BLEND    SNX_VKB_IMG             /* fragment: ordered blend uses IMG+nimg, after the guest images */
 #define SNX_VKB_CAPTURE  (SNX_VKB_IMGBUF + 8)    /* fragment: sparse capture tile flags and dispatch list */
-#define SNX_VKB_TEXARRAY (SNX_VKB_CAPTURE + 1)   /* up to SNX_TEX_ARRAY distinct indexed handles */
+/* A device without VK_EXT_mesh_shader draws an Ounce's mesh draws with a stand-in (vk/mesh_standin.c): the task and
+   mesh programs translate to compute programs, which write their outputs to a record buffer, and a vertex program made
+   for the mesh program reads them back. Sets 0 and 2 (shader_vk_set(ST_MS), shader_vk_set(ST_TS)) have the two
+   buffers. They come before the texture arrays, which are the last bindings of a set's layout without them. The record
+   buffer: a mesh program's outputs, one record of 4 words a slot for each corner of each triangle it writes. The
+   scratch buffer: the mesh workgroups to dispatch, the corners written, the mesh groups each task workgroup launched,
+   and the task payloads (mesh_standin.h) */
+#define SNX_VKB_MESHREC     (SNX_VKB_CAPTURE + 1)
+#define SNX_VKB_MESHSCRATCH (SNX_VKB_MESHREC + 1)
+#define SNX_VKB_TEXARRAY    (SNX_VKB_MESHSCRATCH + 1) /* up to SNX_TEX_ARRAY distinct indexed handles */
 #define SNX_VKB_TEXFUNCS (SNX_VKB_TEXARRAY + 1)  /* their depth compare functions */
 #define SNX_VKB_TEXDEPTH (SNX_VKB_TEXFUNCS + 1)  /* their depth views */
 #define SNX_VKB_TEXMAP   (SNX_VKB_TEXDEPTH + 1)  /* table and element to compact descriptor index */
@@ -536,6 +548,10 @@ extern int g_shader_hmma_coop_tile;
    the less of them): a task program's count, read from its payload's header, is clamped to it, as a count past it is
    undefined behavior that can hang the GPU. 0 offline: not clamped */
 extern u32 g_shader_mesh_tasks_max;
+/* The record slots of a mesh program's vertex where the device has no VK_EXT_mesh_shader (mesh_standin.h): gens[i] is
+   MS_SLOT_POSITION for the position, else the generic of slot i, the per-vertex generics first and then the
+   per-primitive ones (ShaderInfo.prim_mask). Returns the number of slots, 4 words each */
+int shader_mesh_slots(const ShaderInfo* si, u8* gens);
 /* VK_EXT_shader_atomic_float's shaderBufferFloat32AtomicAdd: an SM86 RED.ADD.F32 or ATOMG.ADD.F32 on global memory is
    one OpAtomicFAddEXT, else a compare and exchange loop on the word's bits (sm86_translate.c's atomic_fadd). 0 offline */
 extern int g_shader_float_atomic_add;

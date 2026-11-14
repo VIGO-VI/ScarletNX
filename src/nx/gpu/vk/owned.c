@@ -539,7 +539,11 @@ static void own_publish(u64 cpu, u64 size, VkOwnRes* r, u64 off, int in_place) {
     /* Unified memory, over memory an import holds: the result is copied there on the GPU, in stream order, with no
        owner and no trap (each trap let go of the imports over its pages, and the next use made them again). Older
        owners of the bytes go: they are written over whole */
-    if (in_place && vk_uma_held(cpu, size)) {
+    /* asked whether an import holds it or not: the import is what makes the copy a GPU one, in stream order, and
+       vk_uma_held's answer was false for every span that had none, which sent the whole span through own_land below:
+       a readback of its own, waiting for the queue to drain before the CPU needs one byte of it. It binds the range
+       itself, and answers 0 with no import to be had, which lands it as before */
+    if (in_place && (!own_traps() || vk_uma_held(cpu, size))) {
         own_drop(cpu, size);
         if (vk_uma_publish(cpu, size, r->buf, off)) return;
     }

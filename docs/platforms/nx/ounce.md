@@ -498,6 +498,50 @@ as 0, 0, 0, 1, and storage buffers of the two stages bound to all the memory map
 drew only the mesh programs alone without per-primitive outputs had no fault in 319 frames, which is too few to be
 sure. So the setting stays off.
 
+### The stand-in
+
+MoltenVK has no `VK_EXT_mesh_shader` (`strings libMoltenVK.dylib | grep -c VK_EXT_mesh_shader` is 0), so a device
+without it drew none of the world: the 14 to 30 mesh draws a frame are the 3D scene's own passes, and every one of
+them was skipped while the HUD (sead's programs, no mesh draws) still drew. That is the black screen of a run that
+otherwise looked healthy.
+
+`gpu/mesh_standin.h` and `vk/mesh_standin.c` draw those draws without the extension, behind the same experimental
+`mesh_draws` setting:
+
+- The task program translates to a compute program (`ShaderInfo.mesh.standin`), with its payload in the scratch
+  buffer at `MS_SCRATCH_PAYLOADS + task * payload words` instead of `TaskPayloadWorkgroupEXT`. Instead of
+  `OpEmitMeshTasksEXT` it writes the count of groups it would have launched to its word of the scratch's counts, and
+  adds `MS_GROUP_SLOTS` (32) to the scratch's dispatch count, once for each task workgroup.
+- The mesh program translates to a compute program. It reads its launcher's payload, and instead of
+  `OpSetMeshOutputsEXT` and the mesh output variables it writes a record for each corner of each triangle it emits:
+  `MS_SLOT_WORDS` (4) words a slot, the position first, then the per-vertex generics (the OMAP's) and then the
+  per-primitive ones. Each workgroup takes `3 * primitives` corners from the record buffer with one atomic, and stops
+  at the buffer's end (`MS_SCRATCH_CAP`, 64 KiB a draw).
+- A vertex program made for the mesh program (`vk_mesh_standin_vertex`) reads `gl_VertexIndex`'s record and writes
+  the position and the same locations, the per-primitive ones flat, as a vertex program's outputs. It is drawn with
+  `vkCmdDrawIndirect` on the draw's corner count, so a task workgroup's slots that launched nothing are never drawn.
+- A task workgroup's slots are its block of `MS_GROUP_SLOTS` in the dispatch: the slot whose index in its task's
+  launch is past the count that task wrote returns at once. The dispatch count thus has to be one block for each task
+  workgroup, not one for each group the tasks launched (an earlier bug read another task's payload and the GPU hung).
+- The scratch and the record buffers are the `SNX_VKB_MESHSCRATCH` and `SNX_VKB_MESHREC` bindings of sets 0 (the mesh
+  program and the vertex program) and 2 (the task program). The draw ends the rendering pass to dispatch, then opens
+  it again, so each stand-in draw costs one pass restart and two barriers.
+
+The black screen of gameplay had a second cause, and not a mesh one: with `tensor_standin=1` (a stand-in for the
+game's tensor passes) the scene's own 3D pass drew nothing, and the composited frame that the presented buffer gets
+from a 6-index quad sampled a scene buffer that only ever saw a colour clear. With `tensor_standin=0` — the native
+`VK_KHR_cooperative_matrix` path, which the local MoltenVK has — the same draws put Link in the Deku Tree on screen.
+So the world needs `mesh_draws=1` (this stand-in) and `tensor_standin=0` on this Mac.
+
+State: the draws translate (both validate with `spirv-val`), the pipelines are made, and the world draws -- the menu
+screens show the 3D scene behind them, where they were black before. The frame time is not there yet: with the world
+drawn the load screen measured 4 frames a second (a run whose stand-in draw was suppressed measured the same), so the
+cost is in the dispatches and barriers, not in the scene's own shading. Measured on a wedged driver afterwards, and so
+not: 0.5 to 0.8 frames a second, even at the title screen, which measured 115 before. Next: dispatch the task and mesh
+programs of a batch of consecutive stand-in draws in one block with one barrier before them and one after, and read a
+Metal System Trace (`xctrace record --template 'Metal System Trace' --attach <pid>`) of a frame to say what an
+encoder switch costs there.
+
 ### Open questions
 
 - Which mode values `SetGeometryProcessingMode` takes (2 before mesh draws) and what macro 0x1f does.

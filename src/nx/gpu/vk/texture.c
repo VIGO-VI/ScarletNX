@@ -609,9 +609,10 @@ static int level_upload_pitch(Upload* u, const UpLevel* lv, u64 gva, u64 lsz, u6
 
 /* for the stats line: every load and its bytes, and those of some blocks alone (tex_patch) */
 static struct {
-    u64 uploads, partial, partial_bytes;
+    u64 uploads, partial, partial_bytes, first, again;
     u64 pipelines, pipeline_ns;
 } g_tex_loads;
+static u64 g_rehash[5]; /* 0 a storage image the GPU wrote, 1 a copy pending, 2 a write in place, 3 the hash, 4 unchanged */
 void vk_texture_pipeline_made(u64 ns) {
     g_tex_loads.pipelines++;
     g_tex_loads.pipeline_ns += ns;
@@ -619,6 +620,13 @@ void vk_texture_pipeline_made(u64 ns) {
 void vk_texture_pipeline_stats(u64* count, u64* ns) {
     *count = g_tex_loads.pipelines;
     *ns = g_tex_loads.pipeline_ns;
+}
+void vk_tex_rehash_stats(u64* c) {
+    for (int i = 0; i < 5; i++) c[i] = g_rehash[i];
+}
+void vk_tex_first_stats(u64* first, u64* again) {
+    *first = g_tex_loads.first;
+    *again = g_tex_loads.again;
 }
 void vk_tex_stats(u64* uploads, u64* bytes) {
     *uploads = g_tex_loads.uploads;
@@ -1203,6 +1211,9 @@ static int tex_upload_(Surf* t) {
     SNX_ZONE_T(z_up, "texture upload", "%ux%u", t->w, t->h);
     SNX_ZONE_VALUE(z_up, t->size);
     g_tex_loads.uploads++;
+    if (t->upload_valid) g_tex_loads.again++; else g_tex_loads.first++;
+    LOG_LIMIT(40, "tex upload: %llx %ux%u %ux%u layer %u, %llu bytes, format %#x\n", (unsigned long long)t->gva, t->w, t->h,
+              t->sw, t->sh, t->layers, (unsigned long long)t->size, t->f.vk);
     if (!t->bricks) /* a brick at a time for the others */
         __atomic_add_fetch(&g_tex_upload_bytes, t->size, __ATOMIC_RELAXED);
     if (t->upload_valid || !t->bc7_wrote) later_wrote(t); /* the first load, or a write: not a failed one tried again */
@@ -1403,7 +1414,20 @@ static int tex_copy_pending(Surf* t) {
     return 1;
 }
 /* the texture's memory hashed again, and loaded again when that changed: 1 if it did */
+u64 g_st_gva[8];
+void* g_st_surf[8];
+/* for the stats line: why tex_rehash loaded a texture, or left it (vk_tex_rehash_stats) */
 static int tex_rehash(Surf* t) {
+    /* The image a compute dispatch bound as a storage image is the image this would load into (measured: the same
+       Surf* for all of a title's three written images). The dispatch wrote that image, so guest memory behind it is
+       its copy, not the other way round: hashing it and loading it back only returns what the image already holds */
+    for (int q = 0; q < 8; q++)
+        if (g_st_gva[q] == t->gva && g_st_surf[q] == (void*)t && t->upload_valid) {
+            g_rehash[0]++;
+            t->gw = gpu_mem_generation();
+            t->hash = ~t->hash;
+            return 0;
+        }
     t->gw = gpu_mem_generation();
     if (tex_copy_pending(t)) return 1;
     /* The GPU wrote its bytes in place and that write is still pending: its content is new, so the upload is due
@@ -1418,7 +1442,11 @@ static int tex_rehash(Surf* t) {
     u64 hh = tex_hash(t);
     /* a sparse texture whose mapped levels changed: memory bound for the new ones, which are loaded */
     int rebound = t->sparse && tex_bind(t) != 0;
-    if (hh == t->hash && t->upload_valid && !rebound) return 0;
+    if (hh == t->hash && t->upload_valid && !rebound) {
+        g_rehash[4]++;
+        return 0;
+    }
+    g_rehash[3]++;
     if (tex_upload(t)) t->hash = hh; /* an incomplete upload keeps the old hash, so the next check retries it */
     return 1;
 }

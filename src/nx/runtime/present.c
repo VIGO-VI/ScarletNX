@@ -34,6 +34,8 @@ void vi_show_buffer(u32 nvmap_id, u32 offset, u32 w, u32 h, u32 pitch, u32 layou
     }
     /* the flips are the display's: the guest's buffer is never turned */
     int known = slot >= 0 && slot < VI_SLOTS;
+    LOG_LIMIT(2, "vi: showing the buffer at %llx, %ux%u, %u bytes a line, format %#x (gpu_trace_target takes it)\n",
+              (unsigned long long)(a + offset), w, h, pitch, fmt);
     g_renderer->present_buffer(a + offset, w, h, pitch, layout, bhl, fmt, crop, transform,
                                known ? __atomic_load_n(&g_pace.released_ns[slot], __ATOMIC_RELAXED) : 0,
                                known ? __atomic_load_n(&g_pace.period_ns[slot], __ATOMIC_RELAXED) : 0, 0);

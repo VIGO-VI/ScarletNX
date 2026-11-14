@@ -146,8 +146,13 @@ int vk_gpuprof_calibrated(void) {
 static int gp_on(void) {
     if (g_on < 0) {
         char say[640];
-        g_on = vk_gpuprof_setting(g_settings.gpu_profile, g_vk.props.limits.timestampComputeAndGraphics,
-                                  g_vk.has_portability, g_vk.props.deviceName, say, sizeof say);
+        /* 2: the dispatches alone, by program, on a driver where 1 runs as 0. A measurement: a portability driver's
+           every timestamp is a Metal encoder that waits for the work before it, so a run reads slower than the frame
+           and its shares are what it is for */
+        g_on = g_settings.gpu_profile == 2 && g_vk.props.limits.timestampComputeAndGraphics
+                   ? 2
+                   : vk_gpuprof_setting(g_settings.gpu_profile, g_vk.props.limits.timestampComputeAndGraphics,
+                                        g_vk.has_portability, g_vk.props.deviceName, say, sizeof say);
         if (say[0]) WARN("%s\n", say);
     }
     if (g_dead) return 0;
@@ -406,7 +411,10 @@ void vk_gpuprof_waited(u64 value, int kind) {
 }
 /* before vkCmdBeginRendering, outside any pass */
 void vk_gpuprof_pass_begin(VkCommandBuffer cb, const Surf* rt, const Surf* zt) {
-    GpSlot* g = gp_slot_reset(cb, gp_on());
+    GpSlot* g;
+    g_in_pass = 0;
+    if (g_on == 2) return; /* the dispatches alone: a pass's two timestamps are the encoders that cost */
+    g = gp_slot_reset(cb, gp_on());
     if (!g) return;
     if (g->ops.used + 2 > g->ops.queries || g->npass >= GP_QUERIES / 2) {
         g_lost++;

@@ -190,6 +190,12 @@ typedef struct {
        subgroups for both stages: an Ounce's mesh draws (render.c). mesh_stages: the stage bits that the sets and the
        push constants of the graphics pipelines' layouts add for them (VK_PUSH_STAGES), 0 without */
     int has_mesh, has_task;
+    /* 1 when the mesh stage can require a subgroup size: without it the driver's own subgroups are used, which the
+       pipeline's workgroup (a warp) still makes one subgroup of 32 */
+    int mesh_warp_required;
+    /* The compute stand-in for those draws where the device has no VK_EXT_mesh_shader (mesh_standin.h): the task and
+       mesh programs run as compute programs, and a vertex program made for the mesh program draws their records */
+    int has_mesh_standin;
     /* compute pipelines can ask for subgroups of 32 (subgroupSizeControl and computeFullSubgroups, 32 within the
        sizes and compute among requiredSubgroupSizeStages): those of the programs that use other lanes' values do
        (compute.c's cs_make) */
@@ -644,6 +650,9 @@ typedef struct {
 int vk_buffer_image(const u32* tic, int kind, VkBufImg* out);
 /* the staging alignment that suits every use: uniform, storage, vertex and index buffers */
 u64 vk_stage_align(void);
+/* mesh_standin.c: this frame's stand-in region, taken from the ring once and handed out in slices, so that a draw does
+   not wait for the ring (vk_stage's reuse waits while another thread holds vk_lock, which deadlocked frames at 4 fps) */
+u8* vk_mesh_standin_region(u64 bytes, u64 align, VkBuffer* buf, u64* off);
 u64 vk_hash(const void* p, u64 size);
 void vk_hash128(const void* p, u64 size, u64 hash[2]);
 u64 vk_hash_copy(void* dst, const void* src, u64 size); /* vk_hash(src, size), with src copied into dst on the way */
@@ -2096,7 +2105,12 @@ VkSh* vk_shader_get_ex(const DsState* ds, u64 gva, u64 gva_a, int stage, u64 int
    fields in the key's words, and the per-primitive SPH that k names read from the program's code area. A fragment
    program drawn after a mesh program takes the generics that it writes per primitive (ShaderInfo.prim_mask) in the
    clip word of its key */
-VkSh* vk_shader_mesh(const DsState* ds, u64 gva, int stage, const DsMeshKey* k);
+VkSh* vk_shader_mesh(const DsState* ds, u64 gva, int stage, const DsMeshKey* k, int standin);
+/* mesh_standin.c: a mesh program's stand-in where the device has no VK_EXT_mesh_shader (mesh_standin.h). The vertex
+   program made for it, and the compute pipeline of its task or mesh program */
+VkSh* vk_mesh_standin_vertex(VkSh* mesh);
+VkPipeline vk_mesh_standin_pipeline(VkSh* s);
+VkPipelineLayout vk_mesh_standin_layout(u32 arrays);
 /* whether the constant buffer words s's translation read still hold in ds's bound buffers (vk_shader_get's check on
    a hit, for a caller that kept s) */
 int vk_shader_cb_hold(const DsState* ds, const VkSh* s);
@@ -2191,7 +2205,12 @@ void vk_pipeline_lib_stats(u64 made[4], u64 hits[4], u64 make_ms[4], u64* links,
 void vk_pipeline_lib_waits(u64* waits, u64* wait_ms, u64* behind_opt_ms, u64* max_ms, int* opt_workers);
 /* the shipped programs' parts warmed into the pipeline cache ahead of their draws: made, those the cache had, their ms */
 void vk_pipeline_lib_warm_stats(u64* made, u64* hit, u64* ms);
-void vk_tex_stats(u64* uploads, u64* bytes); /* texture uploads from guest memory so far, and their bytes */
+void vk_tex_stats(u64* uploads, u64* bytes);
+void vk_tex_first_stats(u64* first, u64* again);
+void vk_ms_fill_report(void); /* TEMP: the pixels each draw can shade, its viewport clipped to the target, a frame */
+/* why a texture was re-read or left: 0 a storage image the GPU wrote, 1 a copy pending, 2 a write in place, 3 its
+   hash changed, 4 unchanged */
+void vk_tex_rehash_stats(u64* c); /* uploads of a texture new to this run, and of one loaded again */ /* texture uploads from guest memory so far, and their bytes */
 u64 vk_tex_hashes(void); /* texture memory hashed so far, whole or sampled, to learn whether it changed */
 u64 vk_rt_made(void);                        /* render targets made so far */
 VkPipelineCache vk_pipeline_cache(void);     /* for pipelines made elsewhere (compute) */
@@ -2233,6 +2252,10 @@ int vk_display_wait(u64 deadline_ns, u64* refresh_ns);
 /* compute.c */
 void vk_dispatch(const DispatchState* d);
 void vk_compute_land(void); /* pending compute results into guest memory, now */
+/* tensor.c: a game's tensor-core network, its passes stood in for (setting tensor_standin). vk_tensor_remember: the
+   picture the network samples, which its last pass's image then gets. vk_tensor_standin: that dispatch recorded (1) */
+void vk_tensor_remember(const Surf* in);
+int vk_tensor_standin(VkCommandBuffer cb, Surf* out);
 /* the compute results so far, submitted and put aside to land later: the batch to wait for (0: none pending) */
 u64 vk_compute_put_aside(void);
 void vk_compute_wait(u64 value);                     /* until the compute batch is done (any thread, without vk_lock) */
@@ -2249,6 +2272,9 @@ int vk_compute_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off);
 extern VkSemaphore g_vk_csem;  /* timeline semaphore the compute queue signals */
 extern u64 g_vk_cs_wait_value; /* the value graphics work waits for before reading compute results */
 extern u64 g_vk_dispatches, g_vk_cs_batches, g_vk_cs_wait_ns; /* statistics */
+extern u64 g_cs_standins;
+extern u64 g_st_gva[8];
+extern void* g_st_surf[8]; /* dispatches a network's pass was stood in for (setting tensor_standin) */
 extern u64 g_vk_cs_cpu_reads; /* dispatches kept on the compute queue because the CPU reads what they write */
 /* uma.c: the device's memory model, and guest memory that the GPU reads in place (vk_memory) */
 int vk_uma_choose(int has_import, int has_ahb, int has_placed);
@@ -2267,6 +2293,7 @@ u64 vk_cs_skipped(char* why, size_t size);
 /* ends the dynamic rendering pass, if one is open. The caller's file and line count the passes it ended, which the
    stats every 600 presents name (vk_pass_ends_log): what splits a frame into many passes */
 void vk_render_end_at(const char* file, int line);
+int vk_render_open(void);
 #define vk_render_end() vk_render_end_at(__FILE__, __LINE__)
 /* the guest's fragment barrier (NVN's ORDER_FRAGMENTS or INVALIDATE_TEXTURE, the 3D engine's): the open pass's later
    draws in a feedback loop see what its earlier draws wrote (feedback_order) */
@@ -2361,7 +2388,8 @@ int vk_memh_mem(void* user, u64 address, u32* words, u32 count);
    accesses a barrier names see the writes before it */
 #define VK_STORAGE_IMAGE_ACCESS (VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
 extern u64 g_vk_drawn, g_vk_skipped; /* draws recorded, and draws skipped (unsupported topology, failed shader) */
-extern u64 g_vk_mesh_draws, g_vk_mesh_drawn; /* of them, an Ounce's mesh draws, and those recorded */
+extern u64 g_vk_mesh_draws, g_vk_mesh_drawn;
+extern u64 g_ms_nostask, g_ms_begun, g_ms_skips, g_ms_fs, g_ms_nofs;
 /* The ordered capture fallback (render.c capture_draw) records a clear, a draw and a resolve for every primitive: past
    this many primitives a draw is skipped instead. Statistics: draws captured, their primitives, the draws skipped */
 #define VK_CAPTURE_PRIMITIVES_MAX 256u

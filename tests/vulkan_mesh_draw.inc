@@ -152,7 +152,7 @@ static int check_mesh_draws(void) {
                      .max_primitives = 1,
                      .primitive_vertices = 3,
                      .prim_sph = (u32)header};
-    VkSh* shader = vk_shader_mesh(state, primitive, ST_MS, &key);
+    VkSh* shader = vk_shader_mesh(state, primitive, ST_MS, &key, 0);
     CHECK(shader && !shader->failed && shader->si.prim_mask == 1 && shader->si.out_mask == 1);
     if (shader && shader->si.prim_mask != 1)
         fprintf(stderr, "vulkan_headless: a per-primitive SPH at %#llx: generics %#x per primitive, not 1\n",
@@ -167,7 +167,7 @@ static int check_mesh_draws(void) {
     CHECK(!gmem_write(large + 14 * 4, omap, sizeof omap));
     key = (DsMeshKey){.mesh_threads = 1, .mesh_payload = 0x80, .max_vertices = 256, .max_primitives = 1,
                       .primitive_vertices = 3};
-    shader = vk_shader_mesh(state, large, ST_MS, &key);
+    shader = vk_shader_mesh(state, large, ST_MS, &key, 0);
     CHECK(shader && shader->failed && strstr(shader->si.first_unsupported, "maxMeshOutputMemorySize"));
     if (shader && !strstr(shader->si.first_unsupported, "maxMeshOutputMemorySize"))
         fprintf(stderr, "vulkan_headless: a mesh program past the output limit: failed %d, \"%s\"\n", shader->failed,

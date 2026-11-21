@@ -1012,6 +1012,9 @@ jobs:
         if: ${{ !cancelled() && steps.macos-build.outcome == 'success' }}
         env:
           SHORT: ${{ steps.commit.outputs.short }}
+          # KosmicKrisp is carried by macos_app (scripts/ci/apple.sh). The hash is empty, so the app carries MoltenVK alone.
+          SNX_KOSMICKRISP_SDK_VERSION: ""
+          SNX_KOSMICKRISP_SDK_SHA256: ""
         run: scripts/ci/apple.sh macos_app
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() && steps.macos-build.outcome == 'success' }}

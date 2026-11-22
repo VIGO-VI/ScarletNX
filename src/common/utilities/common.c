@@ -1203,7 +1203,7 @@ static void looked_in(const SnxVulkanPlaces* at, const char* sub, char* out, siz
    bundle's Frameworks (../Frameworks from Contents/MacOS); MoltenVK also as the framework an iOS app holds */
 static const char* const moltenvk_own[] = {"libMoltenVK.dylib", "../Frameworks/libMoltenVK.dylib",
                                            "Frameworks/MoltenVK.framework/MoltenVK"};
-static const char* const kosmickrisp_own[] = {"libkosmickrisp_icd.json", "../Frameworks/libkosmickrisp_icd.json"};
+static const char* const kosmickrisp_own[] = {"libkosmickrisp_icd.json", "../Resources/libkosmickrisp_icd.json", "../Frameworks/libkosmickrisp_icd.json"};
 static const char* const loader_own[] = {"libvulkan.1.dylib", "../Frameworks/libvulkan.1.dylib"};
 char* snx_vulkan_driver(const char* program) {
 #ifdef __APPLE__

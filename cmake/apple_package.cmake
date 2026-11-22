@@ -15,7 +15,7 @@
 # library goes in the app's Frameworks, where the runtime has SDL load it (backend/sdl3.c). Without it the macOS app
 # uses the system's Vulkan loader (Homebrew's molten-vk), and the iOS app has none.
 set(SNX_MOLTENVK "" CACHE PATH "An extracted MoltenVK release whose library the Apple app carries (empty: none)")
-# SNX_KOSMICKRISP is a LunarG Vulkan SDK's macOS folder: lib/../Frameworks/libvulkan_kosmickrisp.dylib, lib/libvulkan.1.dylib and
+# SNX_KOSMICKRISP is a LunarG Vulkan SDK's macOS folder: lib/libvulkan_kosmickrisp.dylib, lib/libvulkan.1.dylib and
 # share/vulkan/icd.d/'s KosmicKrisp JSON. The macOS app carries the driver, its loader and an ICD JSON whose path is
 # relative, so a game's runtime copy of them works outside the bundle too (docs/hosts/apple.md). The system's KosmicKrisp
 # serves a build without it, from Homebrew's mesa or the SDK on the Mac. LunarG's build is self-contained, unlike
@@ -119,17 +119,14 @@ else()
         endforeach()
         # a path relative to the JSON: the copy a game's runtime has in its own folder finds its driver there
         set(kk_icd "${PROJECT_BINARY_DIR}/libkosmickrisp_icd.json")
-        file(WRITE "${kk_icd}" "{\n    \"file_format_version\": \"1.0.0\",\n    \"ICD\": {\n        \"library_path\": \"../Frameworks/libvulkan_kosmickrisp.dylib\",\n        \"api_version\": \"${kk_api}\"\n    }\n}\n")
+        file(WRITE "${kk_icd}" "{\n    \"file_format_version\": \"1.0.0\",\n    \"ICD\": {\n        \"library_path\": \"libvulkan_kosmickrisp.dylib\",\n        \"api_version\": \"${kk_api}\"\n    }\n}\n")
         # the library each name stands for: install() keeps a symbolic link as it is, and a link into the SDK's or
         # Homebrew's own folder would break in the app, or in a game's folder that has no such folder
         get_filename_component(kk_driver "${kk_driver}" REALPATH)
         get_filename_component(kk_loader "${kk_loader}" REALPATH)
         install(FILES "${kk_driver}" DESTINATION Frameworks RENAME libvulkan_kosmickrisp.dylib)
         install(FILES "${kk_loader}" DESTINATION Frameworks RENAME libvulkan.1.dylib)
-        install(FILES "${kk_icd}" DESTINATION Resources)
-        # the driver links libraries outside the system: carry them, and sign the copies again, or dyld hangs on the
-        # driver in the app (scripts/apple-driver-frameworks.sh says why)
-        install(CODE "execute_process(COMMAND sh \"${CMAKE_SOURCE_DIR}/scripts/apple-driver-frameworks.sh\" \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/Frameworks\")")
+        install(FILES "${kk_icd}" DESTINATION Frameworks)
         # the licenses the SDK carries with the driver and the loader: its Licenses folder, and a LICENSE file
         if(IS_DIRECTORY "${SNX_KOSMICKRISP}/../Licenses")
             install(DIRECTORY "${SNX_KOSMICKRISP}/../Licenses/"

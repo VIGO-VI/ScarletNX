@@ -32,6 +32,13 @@ u64 mem_mapped_run(u64 address, u64 size) {
     (void)size;
     abort();
 }
+
+/* a state's empty recording is remade at its address: the map succeeds, and every address is already mapped */
+int mem_user_mapped(u64 addr, u64 size) { return mem_mapped_run(addr, size) == size; }
+int mem_map(u64 addr, u64 size, u32 state, u32 perm) {
+    (void)addr, (void)size, (void)state, (void)perm;
+    return 0;
+}
 int gmem_write(u64 address, const void* data, u64 size) {
     (void)address;
     (void)data;

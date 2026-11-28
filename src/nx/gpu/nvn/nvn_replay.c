@@ -561,6 +561,13 @@ static void writes_land(void) {
 }
 static int run(void* arg) {
     NvnJob* j = (NvnJob*)arg;
+    /* A slot a state restored with no queue is not a submission of any queue's: the state's unused slots carry no queue
+       and a kind, and indexing q[-1] for one walked off the array. Such a job is released, not run */
+    if (j->kind != JOB_SETTLE && (j->queue < 1 || j->queue > NVN_QUEUES)) {
+        LOG_LIMIT(4, "nvn: a job of kind %u names queue %u, which no queue has: released\n", j->kind, j->queue);
+        j->queue = 0;
+        return 1;
+    }
     NvnReplayQueue* q = j->kind == JOB_SETTLE ? NULL : &g_nvn.replay.q[j->queue - 1]; /* JOB_SETTLE is no queue's */
     switch (j->kind) {
         case JOB_SUBMIT: {

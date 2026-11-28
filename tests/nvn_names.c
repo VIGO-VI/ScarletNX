@@ -76,6 +76,13 @@ u64 mem_mapped_run(u64 addr, u64 size) {
     (void)addr;
     return size;
 }
+
+/* a state's empty recording is remade at its address: the map succeeds, and every address is already mapped */
+int mem_user_mapped(u64 addr, u64 size) { return mem_mapped_run(addr, size) == size; }
+int mem_map(u64 addr, u64 size, u32 state, u32 perm) {
+    (void)addr, (void)size, (void)state, (void)perm;
+    return 0;
+}
 /* a 64-bit game's: no 32-bit thread runs the game's callbacks */
 /* no GPU thread: each submission is read at once */
 u64 nvn_replay_submitted(void) { return 0; }

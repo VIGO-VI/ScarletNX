@@ -49,6 +49,12 @@
 #include <time.h>
 #include <stdatomic.h>
 
+static int g_save_q;                 /* a save asked for and not yet served */
+static char g_save_qpath[1024];
+static int g_save_qframes;           /* the frame under way when it was asked for */
+static u64 g_save_qat;               /* and the time, for a program that presents nothing */
+static int g_save_qtries;
+
 typedef char state_pointers_are_8_bytes[sizeof(void*) == 8 ? 1 : -1]; /* pointer fields hold the numbers below */
 static_assert(SNX_UI_IMAGE_W == SNX_STATE_THUMB_W && SNX_UI_IMAGE_H == SNX_STATE_THUMB_H,
               "a state's thumbnail is the menu's picture, on every console");
@@ -1254,6 +1260,21 @@ int state_save(const char* path, char* why, size_t whysize) {
         WARN("state: %s wasn't saved: %s\n", path, why);
         return -1;
     }
+    {
+        /* A state taken while the game was changing a structure holds it torn, and the game asserts on it after the load.
+           Only an instant where every thread was already waiting is one it resumes from: -2 asks for another instant */
+        static int tries;
+        int running = kernel_running_count();
+        if (running && ++tries < 40) {
+            game_resume();
+            snprintf(why, whysize, "%d thread(s) were running game code", running);
+            return -2;
+        }
+        if (running)
+            WARN("state: saving although %d thread(s) were running game code; the quiet instant never came in 40 tries\n",
+                 running);
+        tries = 0;
+    }
     if (game_pause()) {
         snprintf(why, whysize, "the game didn't stop to be saved");
         WARN("state: %s wasn't saved: %s\n", path, why);
@@ -1561,7 +1582,12 @@ static void state_unattended(void) {
     if (row_get(g_settings.state_saves, saves, &at, slot, sizeof slot) && ms >= at) {
         saves++;
         row_path(path, sizeof path, slot);
-        state_save(path, why, sizeof why);
+        if (!g_save_q) {
+            snprintf(g_save_qpath, sizeof g_save_qpath, "%s", path);
+            g_save_q = 1;
+            g_save_qframes = atomic_load_explicit(&g_frames, memory_order_relaxed);
+            g_save_qat = ms;
+        }
     }
     if (row_get(g_settings.state_loads, loads, &at, slot, sizeof slot) && ms >= at) {
         loads++;
@@ -1748,8 +1774,29 @@ static void ask_do(int op, int slot) {
     else
         toast("Loaded %s", label);
 }
+
+/* A save waits for the frame under way to finish: a state taken in the middle of one holds threads and services part way
+   through a call, and no load resumes that. A program that presents nothing falls back to half a second */
+static void state_serve_pending(u64 ms) {
+    char why[256];
+    int rr;
+    if (!g_save_q) return;
+    if (atomic_load_explicit(&g_frames, memory_order_relaxed) == g_save_qframes && ms < g_save_qat + 500) return;
+    g_save_q = 0;
+    rr = state_save(g_save_qpath, why, sizeof why);
+    if (rr == -2 && ++g_save_qtries < 40) { /* not a quiet instant: ask again at once, the gate has its own limit */
+        g_save_q = 1;
+        g_save_qframes = -1;
+        g_save_qat = 0;
+        return;
+    }
+    g_save_qtries = 0;
+    LOG("state: unattended save '%s' at %llu ms rc=%d why='%s'\n", g_save_qpath, (unsigned long long)ms, rr, why);
+}
+
 void state_poll(void) {
     int want = overlay_states_shown(), op = g_ask;
+    state_serve_pending(unattended_ms());
     state_unattended();
     /* the save states' pages hold the game while they show: their thumbnails are what the player sees */
     if (want && !g_menu_pause)

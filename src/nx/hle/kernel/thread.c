@@ -1124,6 +1124,15 @@ void kernel_release(void) {
     pm_unlock(&g_host.kernel.pool_lk);
     klock_unlock();
 }
+/* the live threads that were running game code when the pause stopped them: a state taken at such an instant holds a
+   structure the game was in the middle of changing, which it cannot resume from */
+int kernel_running_count(void) {
+    int n = 0;
+    pm_lock(&g_host.kernel.klock);
+    FOR_LIVE_THREADS(t) if (t->park == PARK_RUN) n++;
+    pm_unlock(&g_host.kernel.klock);
+    return n;
+}
 #undef FOR_LIVE_THREADS
 
 /* the main thread, as the console starts an application: its stack mapped in the stack region between two free guard

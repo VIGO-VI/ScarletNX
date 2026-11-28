@@ -28,6 +28,10 @@ u64 plat_ns(void) { return 0; }
 int gvk_active(void) { return g_gvk; }
 int nvn_loader_active(void) { return 0; }
 int game_pause(void) { return !g_stops; }
+/* the quiet instant's count: none of this test's threads is a guest thread running game code, and the test links with
+   unresolved symbols ignored, so the gate needs a definition here */
+int kernel_running_count(void);
+int kernel_running_count(void) { return 0; }
 void logf_(int lvl, const char* fmt, ...) {
     va_list args;
     (void)lvl;

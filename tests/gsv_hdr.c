@@ -130,6 +130,13 @@ u64 mem_mapped_run(u64 addr, u64 size) {
     UNUSED("mem_mapped_run");
     return 0;
 }
+
+/* a state's empty recording is remade at its address: the map succeeds, and every address is already mapped */
+int mem_user_mapped(u64 addr, u64 size) { return mem_mapped_run(addr, size) == size; }
+int mem_map(u64 addr, u64 size, u32 state, u32 perm) {
+    (void)addr, (void)size, (void)state, (void)perm;
+    return 0;
+}
 void mem_query(u64 addr, MemBlock* out) {
     (void)addr, (void)out;
     UNUSED("mem_query");

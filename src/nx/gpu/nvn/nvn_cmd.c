@@ -582,6 +582,20 @@ static void ctl_look(u64 cb) {
 }
 
 /* the runtime's one recording without records: an END */
+/* A state names the page this process's empty recording had, and the game's own command buffers hold the address that
+   recording returned. The page is made again at that address, so those handles resolve: it holds one END record and
+   nothing else, so this is exact. 0 when the address is taken here, which makes a new page instead */
+u64 nvn_empty_recording_restore(u64 at) {
+    if (!at) return 0;
+    pm_lock(&g_nvn.cmd.lock);
+    if (!mem_user_mapped(at, 0x1000) && mem_map(at, 0x1000, MS_KERNEL, PERM_RW))
+        at = 0;
+    else
+        put_hdr(at, OP_END, 8, 0);
+    pm_unlock(&g_nvn.cmd.lock);
+    return at;
+}
+
 static u64 empty_recording(void) {
     u64 at;
     pm_lock(&g_nvn.cmd.lock);

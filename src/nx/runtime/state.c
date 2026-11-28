@@ -739,6 +739,7 @@ static void nil_host(Hle* c) {
     for (i = 0; i < BSD_MAX; i++) {
         NIL(c->bsd.bsds[i].lk);
         for (u32 k = 0; k < BSD_MAX_FD; k++) {
+            if (c->bsd.bsds[i].fd[k].s) c->bsd.bsds[i].fd[k].flags |= BSD_FD_HELD;
             NIL(c->bsd.bsds[i].fd[k].s); /* an eventfd's in HEAP_EVENTFD, made again at a load */
             NIL(c->bsd.bsds[i].fd[k].bcast);
         }
@@ -1430,6 +1431,7 @@ int state_load(const char* path, char* why, size_t whysize) {
     drop_host();
     if (load_memory(r, &plan, why, whysize)) fatal("The save state's guest memory couldn't be loaded: %s", why);
     install_hle((Hle*)hle.p, &plan);
+    bsd_state_sockets_lost(); /* a state holds no connection: what it held reads as hung up */
     kernel_waiters_rebuild(); /* from the threads' waits: the state holds those, not the mask */
     for (i = 0; i < KSHMEM_MAX; i++) /* the running game's shared memories the state has no use for */
         if (cur_host[i] && cur_host[i] != plan.host[i]) mem_pool_host_free(cur_host[i], cur_off[i], cur_size[i]);

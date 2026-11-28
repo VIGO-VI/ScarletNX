@@ -2253,6 +2253,13 @@ snx_service_swipc(snx-test-bsd-service hle/services/network/bsd.swipc)
 target_link_libraries(snx-test-bsd-service PRIVATE scarletnx-ldn)
 add_test(NAME bsd_service COMMAND snx-test-bsd-service)
 set_tests_properties(bsd_service PROPERTIES TIMEOUT 60)
+# a save state holds no connection: a descriptor it dropped reads as hung up, not as invalid
+add_executable(snx-test-bsd-hung-up bsd_hung_up.c)
+snx_test_target(snx-test-bsd-hung-up gnu23)
+snx_service_swipc(snx-test-bsd-hung-up hle/services/network/bsd.swipc)
+target_link_libraries(snx-test-bsd-hung-up PRIVATE scarletnx-ldn)
+add_test(NAME bsd_hung_up COMMAND snx-test-bsd-hung-up)
+set_tests_properties(bsd_hung_up PROPERTIES TIMEOUT 60)
 
 # the Eden room server the room tests talk to (fake_room.h), with the ENet it is written on: a test that links it
 # gets the pinned ENet, never a system one's headers

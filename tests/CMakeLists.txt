@@ -164,6 +164,11 @@ function(snx_test_target target standard)
     snx_test_sanitize(${target})
 endfunction()
 
+# The random generator a save state can carry (nx/hle/rng.c): a state put back must draw the same continuation
+add_executable(snx-test-nx-rng nx_rng.c ${PROJECT_SOURCE_DIR}/src/nx/hle/rng.c)
+snx_test_target(snx-test-nx-rng 99)
+add_test(NAME nx_rng COMMAND snx-test-nx-rng)
+
 if(TARGET snx_ctr_board)
     add_executable(snx-test-3ds-board 3ds_board.c)
     snx_test_target(snx-test-3ds-board 11)
@@ -1499,7 +1504,7 @@ set_tests_properties(swipc_says_why_it_cannot_open PROPERTIES PASS_REGULAR_EXPRE
                      "swipc: cannot open [^\n]*missing\\.swipc: [A-Za-z]")
 
 # This IPC fixture stubs the kernel and needs no NX graphics/media dependencies
-add_executable(snx-test-bsd-service bsd_service.c)
+add_executable(snx-test-bsd-service bsd_service.c kthread_stub.c)
 snx_test_target(snx-test-bsd-service 23)
 snx_service_swipc(snx-test-bsd-service hle/services/network/bsd.swipc)
 target_link_libraries(snx-test-bsd-service PRIVATE scarletnx-ldn)
@@ -1514,7 +1519,7 @@ target_link_libraries(snx-test-fake-room PUBLIC scarletnx-net snx_enet)
 
 # sfdnsres and nifm (dns.c, nifm.c) offline, with bsd.c beside them for whether the console is online
 add_executable(snx-test-network-service network_service.c "${PROJECT_SOURCE_DIR}/src/nx/hle/services/network/bsd.c"
-    own_stub.c)
+    own_stub.c kthread_stub.c)
 snx_test_target(snx-test-network-service 23)
 snx_service_swipc(snx-test-network-service hle/services/network/bsd.swipc hle/services/network/dns.swipc
                   hle/services/network/nifm.swipc)
@@ -1540,7 +1545,8 @@ set_tests_properties(ldn_room PROPERTIES TIMEOUT 120)
 # ldn:u (ldn.c): two consoles in one process, one creating a network and the other joining, with bsd.c beside for
 # the address a game socket binds meanwhile; the session id comes from OpenSSL's generator
 if(TARGET OpenSSL::Crypto)
-    add_executable(snx-test-ldn-service ldn_service.c "${PROJECT_SOURCE_DIR}/src/nx/hle/services/network/bsd.c")
+    add_executable(snx-test-ldn-service ldn_service.c "${PROJECT_SOURCE_DIR}/src/nx/hle/services/network/bsd.c"
+        kthread_stub.c)
     snx_test_target(snx-test-ldn-service 23)
     snx_service_swipc(snx-test-ldn-service hle/services/network/bsd.swipc hle/services/network/ldn.swipc)
     target_link_libraries(snx-test-ldn-service PRIVATE scarletnx-ldn snx-test-fake-room OpenSSL::Crypto)
@@ -1572,7 +1578,7 @@ endif()
 # the NX, 3DS and hactool builds (cmake/dependencies.cmake), not with a GNU ABI-only one
 if(TARGET OpenSSL::SSL)
     add_executable(snx-test-ssl-service ssl_service.c "${PROJECT_SOURCE_DIR}/src/nx/hle/services/network/bsd.c"
-    own_stub.c)
+    own_stub.c kthread_stub.c)
     snx_test_target(snx-test-ssl-service 23)
         snx_service_swipc(snx-test-ssl-service hle/services/network/bsd.swipc hle/services/network/ssl.swipc)
     target_link_libraries(snx-test-ssl-service PRIVATE scarletnx-ldn OpenSSL::SSL)

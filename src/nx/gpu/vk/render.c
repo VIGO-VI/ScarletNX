@@ -24,6 +24,10 @@
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/ledger.h"
 #include "nx/gpu/mesh_standin.h"
+
+/* the per-program mesh attribution, defined at the end of this file and reported at exit */
+void snx_mesh_note(u64 hash, u32 verts, u32 prims);
+void snx_mesh_report(FILE* f);
 #include "nx/gpu/vk/pipeline_parts.h"
 #include "nx/gpu/vk/descriptors.h"
 #include "nx/gpu/vk/descriptor_heaps.h"
@@ -48,6 +52,8 @@
 #include "nx/runtime/platform/tracy.h"
 #include "nx/gpu/vk/predraw.h"
 
+u64 g_vk_pass_now;
+u32 g_vk_pass_w, g_vk_pass_h;
 static struct {
     Surf* rt[8];
     Surf* zt;
@@ -87,6 +93,14 @@ static void rp_record(void) {
     rec_CmdBeginRendering(cb, &ri);
     g_rp.begun = 1;
     g_vk_passes++;
+    g_vk_pass_now = g_vk_passes;
+    g_vk_pass_w = g_rp.ext.width;
+    g_vk_pass_h = g_rp.ext.height;
+    /* A pass area of tens of megapixels costs the GPU far more than a frame's other work, and the driver's own
+       submission timer then shows it. Name the pass, so a long submission can be tied to the surface that costs it */
+    if (g_settings.log_level >= 2 && g_rp.ext.width >= 4096 && g_rp.ext.height >= 4096)
+        LOG_LIMIT(16, "vulkan: pass %llu draws to a %ux%u target\n", (unsigned long long)g_vk_passes, g_rp.ext.width,
+                  g_rp.ext.height);
     const VkRenderingAttachmentInfo* att[10] = {ri.pDepthAttachment, ri.pStencilAttachment};
     for (u32 i = 0; i < g_rp.n; i++) att[2 + i] = g_rp.rt[i] ? &g_rp.ca[i] : NULL;
     for (u32 i = 0; i < 2 + g_rp.n; i++) {
@@ -3323,6 +3337,8 @@ static int mesh_shaders(const DsState* ds, DrawShaders* o) {
         return 0;
     }
     o->meshprog = vk_shader_mesh(ds, p->mesh, ST_MS, k, standin);
+    if (o->meshprog && !o->meshprog->failed)
+        snx_mesh_note(o->meshprog->hash, k->max_vertices, k->max_primitives);
     o->tcs = p->task ? vk_shader_mesh(ds, p->task, ST_TS, k, standin) : NULL;
     o->vs = o->meshprog;
     int bad = !o->meshprog || o->meshprog->failed ? 1 : p->task && (!o->tcs || o->tcs->failed) ? 2 : 0;
@@ -3611,7 +3627,10 @@ static int draw_key(const DsState* ds, const DrawShaders* sh, const VkSh* fs, Su
             LOG_LIMIT(1, "vulkan: this GPU has no logic operations: targets are blended instead\n");
     }
     k->topo_class = topology_class(topology_vk(topology));
-    k->tcs = sh->tcs ? sh->tcs->mod : VK_NULL_HANDLE;
+    /* a stand-in's task program is dispatched as a compute program of its own (mesh_standin.h), never a stage of this
+       pipeline: in the key it would take the tessellation control slot (pipe_info), and a driver is right to refuse a
+       compute module in a tessellation stage (KosmicKrisp: VK_ERROR_UNKNOWN from spirv_to_nir, its draws dropped) */
+    k->tcs = sh->tcs && !sh->standin ? sh->tcs->mod : VK_NULL_HANDLE;
     k->tes = sh->tes ? sh->tes->mod : VK_NULL_HANDLE;
     if (sh->mesh && !sh->standin) { /* no input assembly: the mesh program's triangles, and no vertex input (it reads
                                        none). The stand-in's vertex program draws triangles from the record buffer, with
@@ -4542,6 +4561,21 @@ void vk_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     SNX_ZONE_END(z);
 }
 static void render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o, const DrawTexture* texture) {
+    /* A pass this large is where the GPU has stopped making progress. Name each draw's buffers, so the last one logged
+       names the memory the GPU faulted on or the indirect record it read a count from */
+    if (g_rp.open && (g_rp.ext.width >= 8192 || g_rp.ext.height >= 8192)) {
+        static unsigned long told;
+        if (told++ < 64)
+            LOG("vulkan: in a %ux%u pass, draw indexed %u count %u first %u indirect %#llx draws %u stride %u, index "
+                "%#llx..%#llx f%u, vertex %#llx+%llu, viewport %ux%u at %u,%u, scissor %u..%u x %u..%u%s\n",
+                g_rp.ext.width, g_rp.ext.height, dc->indexed, dc->count, dc->first,
+                (unsigned long long)dc->indirect, dc->draw_count, dc->stride,
+                (unsigned long long)ds->index.addr, (unsigned long long)ds->index.end, ds->index.format,
+                (unsigned long long)ds->vbuf.addr[0], (unsigned long long)ds->vbuf.size[0],
+                ds->vp.clip_x[0] >> 16, ds->vp.clip_y[0] >> 16, ds->vp.clip_x[0] & 0xffffu, ds->vp.clip_y[0] & 0xffffu,
+                ds->vp.scissor_x[0] & 0xffffu, ds->vp.scissor_x[0] >> 16, ds->vp.scissor_y[0] & 0xffffu,
+                ds->vp.scissor_y[0] >> 16, (ds->vp.scissor_on & 1u) ? "" : " (off)");
+    }
     DrawCall normalized;
     if (dc->xfb_control) {
         normalized = *dc;
@@ -4555,7 +4589,9 @@ static void render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o, con
     int bset_ok, b;
     VkSh *vs, *tcs, *tes, *gs, *between[3];
     VkDescriptorSet bset[3];
-    if (!count || !instances) return;
+    /* A mesh draw's count lives in its indirect record, or in its task groups, not here: a zero count is legitimate
+       and the guard below rejected every one of them */
+    if ((!count || !instances) && !dc->mesh) return;
     vk_frame_check();
     g_mesh_first = VK_NULL_HANDLE; /* an indirect mesh draw's first group is this draw's (mesh_indirect) */
     g_memh_draw++;                 /* and so are the handles from memory (memh_handle) */
@@ -4564,6 +4600,10 @@ static void render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o, con
     int mesh = dc->mesh != 0, vs_bind = mesh ? DS_MESH : 0;
     if (mesh) {
         g_vk_mesh_draws++;
+        if (g_settings.log_level >= 2) /* which pass a mesh draw reached, and the size of its target */
+            LOG_LIMIT(64, "vulkan: mesh draw %llu in pass %llu to a %ux%u target\n",
+                      (unsigned long long)g_vk_mesh_draws, (unsigned long long)g_vk_pass_now, g_vk_pass_w,
+                      g_vk_pass_h);
         /* an indirect one of one record of two words (mesh_indirect), not the 3D form's x y z or a multi-draw's */
         /* the stand-in has limits of its own (ms_begin) */
         if ((dc->indirect && (dc->stride != 8 || dc->indirect_count || dc->draw_count > 1)) ||
@@ -5411,6 +5451,8 @@ retry:
         if (!indexed) voffset = (i32)first; /* the vertex numbers count from the draw's first */
         icount = nq * 6;
         indexed = 2; /* drawn indexed, as triangles */
+        /* index_convert wrote 32-bit indices, whatever the guest's width was, so the type must say so */
+        itype = VK_INDEX_TYPE_UINT32;
     } else if (indexed) {
         u32 ones = isz == 1 ? 0xFFu : isz == 2 ? 0xFFFFu : 0xFFFFFFFFu, ri = ds->index.restart_index & ones;
         u64 bytes = (u64)count * isz;
@@ -5989,14 +6031,21 @@ retry:
     if (mesh && sh.standin)
         /* the records the mesh programs wrote, as the draw's vertices (mesh_standin.h) */
         rec_CmdDrawIndirect(cb, 0, ms.scratch, ms.scratch_off + MS_SCRATCH_DRAW * 4, VK_NULL_HANDLE, 0, 1, 16);
-    else if (mesh && dc->indirect)
+    else if (mesh && dc->indirect) {
         rec_CmdDrawMeshTasksIndirect(cb, abuf, aoff);
-    else if (mesh)
+        g_vk_mesh_drawn++; /* on hardware: the stand-in branch above is not, and neither is a draw that returned */
+    } else if (mesh) {
         rec_CmdDrawMeshTasks(cb, count);
+        g_vk_mesh_drawn++;
+    }
     else if (dc->indirect) {
         if (indexed) rec_CmdBindIndexBuffer(cb, ibuf, ioff, itype);
         draw_indirect(cb, indexed, abuf, aoff, cntbuf, cntoff, dc->draw_count, dc->stride);
     } else if (indexed) {
+        if (g_settings.log_level >= 2)
+            WARN("draw: indexed count %u inst %u first %u, guest index %#llx, buffer %p off %#llx type %d, isz %u, pass "
+                 "%ux%u\n", icount, instances, first, (unsigned long long)ia, (void*)ibuf,
+                 (unsigned long long)ioff, (int)itype, isz, g_rp.ext.width, g_rp.ext.height);
         rec_CmdBindIndexBuffer(cb, ibuf, ioff, itype);
         rec_CmdDrawIndexed(cb, icount, instances, 0, voffset, base_instance);
     } else
@@ -6145,4 +6194,29 @@ void vk_render_draw_texture(const DsState* ds, const DrawTexture* texture) {
     render_draw(&state, &call, &owner, texture);
     g_vk.has_descriptor_heaps = heaps;
     g_draw.sh.vs = NULL;
+}
+
+/* The mesh programs a run drew, by hash, with the draws each served and the size its control section declared. The
+   report names which programs carry the mesh work, which a bare total cannot. */
+typedef struct { u64 hash, draws, verts, prims; } SnxMeshProg;
+#define SNX_MESH_PROGS 64
+static SnxMeshProg g_mesh_progs[SNX_MESH_PROGS];
+static u32 g_mesh_progs_n;
+void snx_mesh_note(u64 hash, u32 verts, u32 prims) {
+    u32 i;
+    for (i = 0; i < g_mesh_progs_n; i++)
+        if (g_mesh_progs[i].hash == hash) break;
+    if (i == g_mesh_progs_n) {
+        if (g_mesh_progs_n == SNX_MESH_PROGS) return;
+        g_mesh_progs[g_mesh_progs_n++] = (SnxMeshProg){.hash = hash, .verts = verts, .prims = prims};
+    }
+    __atomic_add_fetch(&g_mesh_progs[i].draws, 1, __ATOMIC_RELAXED);
+}
+void snx_mesh_report(FILE* f) {
+    for (u32 i = 0; i < g_mesh_progs_n; i++)
+        fprintf(f, "mesh program %016llx: %llu draws, %llu vertices, %llu primitives each\n",
+                (unsigned long long)g_mesh_progs[i].hash,
+                (unsigned long long)__atomic_load_n(&g_mesh_progs[i].draws, __ATOMIC_RELAXED),
+                (unsigned long long)g_mesh_progs[i].verts,
+                (unsigned long long)g_mesh_progs[i].prims);
 }

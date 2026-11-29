@@ -114,6 +114,27 @@ setting Freedreno variables
     help Mesa's Freedreno and Turnip variables, set as the game starts: NAME=value, a ; between two (TU_DEBUG=sysmem).
     help Names start TU_, FD_ or IR3_ (docs.mesa3d.org/drivers/freedreno.html). The launcher's Freedreno Settings
     help write it; left out, the launcher passes its own for every game
+setting State carries the random state
+    key state_random
+    int 0 1
+    default 0
+    words Off|On
+    help 1 = the state file carries the game's random generator state, so a load continues the same sequence the saving run
+    help would have drawn. A test instrument, and a few bytes: off by default so a state stays the size it was
+setting SVC address watch
+    key svc_watch
+    text 24
+    default ""
+    help One guest address to log every WaitForAddress and SignalToAddress for, as hex (41074c1604). Empty: none. It names
+    help the thread and the caller, which a dump of parked threads cannot, and it costs one comparison per call
+setting Random seed
+    key random_seed
+    int 0 2147483647
+    default 0
+    startup
+    help 0 = the host's entropy, which the game's random service draws from. Any other number makes that service
+    help deterministic, so two runs of the same route draw the same numbers and a save state can reproduce a fault that
+    help depends on a random draw. A test instrument: leave it 0 to play
 setting Save state slots
     key state_slots
     int 1 32

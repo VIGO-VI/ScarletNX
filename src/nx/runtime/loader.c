@@ -31,7 +31,9 @@ static int open_module(const SnxModInfo* mi, PFileMap* map) {
     char file[300], path[320];
     snprintf(file, sizeof file, "%s%s", mi->name, mi->is_nro ? ".nro" : "");
     snprintf(path, sizeof path, "exefs/%s", file);
-    if (!fs_map_file(path, map)) return 0;
+    if (!fs_map_file(path, map)) {
+        return 0;
+    }
     if (!fs_map_file(file, map)) return 0;
     WARN("The game's module %s is missing from %sexefs/\n", file, g_datadir);
     return -1;

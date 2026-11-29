@@ -557,3 +557,61 @@ encoder switch costs there.
   the pictures with it look right).
 - The texture keys of task and mesh programs: their integer, rectangle and queried textures do not key a variant yet,
   as the vertex program's do (`vs_tex_variant`).
+
+### What this title measured, and what is refuted
+
+One session's worth of measurements on this Mac (M5, MoltenVK with the local mesh and cooperative-matrix work), so
+that the next one does not walk the same ground. In-world numbers are per-5 s windows of the same scripted run
+(`18000` ms on, 1.2 s apart, pressing A), the last five windows of a run unless said otherwise.
+
+The state it starts from: the world draws (the mesh stand-in, `tensor_standin=0`), and gameplay sits at **17-19 fps**
+with the game rendering its 3D at 480x270 and upscaling to the window itself (its NDSR chain of compute shaders).
+
+| what was tried | result | kept |
+|---|---|---|
+| resolution scale 1.0 vs 0.75 | 20.9/19.2 vs 20.3/18.9, flat | no, and at 0.75 the picture speckles |
+| window 2560x1440 vs 1920x1080 | 18.6 vs 15.7, flat or worse | no |
+| native `VK_EXT_mesh_shader` vs the mesh stand-in | 18.0/16.7 vs 19.4/16.9, flat | both kept, the stand-in is the default |
+| the mesh stand-in ablated entirely | 20.7/24.2/19.9, flat | no |
+| the post-processing group ablated | 16.1, flat | no |
+| every colour draw ablated | 21.4 and still 47 ms a frame: the raster is not the cost | no |
+| cooperative matrices banned (`extension_bans.txt`) | 14.4 in world, 2.6 in menus: the matrix path is worth 35% in world and 40x in menus | no, it is a measurement |
+| the HMMA cooperative-matrix staging, grouped | 19.1-20.2, flat; kept because it is sound | yes |
+| ASTC held exactly instead of BC7 (`astc_mode=1`) | no change at all: textures are sampled natively here | no |
+| render-target publishes on the GPU instead of a readback | **22.4/23.2, about +15-20%**, but Link's geometry exploded in some frames (vertex-visible bytes read before the copy landed) | no, reverted |
+| the tensor stand-in with a Catmull-Rom upscale | 21.9-22.3 fps, and this title's world is black with it: the stand-in does not reach the chain's output image | no |
+| `--resolution=2` | supersamples the *presented* frame (a 5120x2880 shot) at 15 fps, not the game's 3D | no |
+| `--resolution=4` | aborts: `VK_ERROR_INITIALIZATION_FAILED` then signal 6 | no |
+| a fixed render resolution through the game's own table (a RomFS mod rewriting `ResolutionReduceScale` in `Pack/Bootup.Nin_Ounce_NVN2.pack.zs`, flat 1.00) | the game builds 2560x1440 3D targets instead of 480x270, and runs at **2 fps**; at flat 0.50 it still runs at 2.4 fps | no, removed: the frame cost climbs with the pixel count and the game's own NDSR already reconstructs the detail, so the picture gains little for a tenth of the frames |
+| scaling the GPU clock a game reads (`nvnCommandBufferReportCounter`) to make its dynamic resolution climb | 2.4-2.6 fps with 53 ms frames: the scale also breaks the game's own pacing | no, reverted |
+
+Facts worth keeping:
+
+- **The game does not use NVN's DLSS.** `grep -c 'DLSS evaluation'` is 0 in every run, so the renderer's FSR 2 path
+  (`upscale.c`, `dlss_upscaler=1`) has nothing to act on. Its upscaler is NDSR, its own chain of compute shaders, at
+  render scale 0.25 (480x270 for a 1920x1080 output) when its dynamic resolution is at the floor.
+- **The fuzz was the game's own upscaler and is fixed** by main's shader fixes plus the FSR 2 merge: the 1:1 crops are
+  clean where they were covered in green and magenta specks before.
+- The `kid-with-sword-remake` project (a static recompilation of this title, `cheemu21/kid-with-sword-remake`) runs
+  the same game at 60 fps on an M5 with a direct Metal backend (GPU p50 13.6-16.1 ms, frame 16.6-17.0 ms), replaces the
+  NDSR chain with MetalFX by shader key (`upscaler_chain` = `<key>,...><last>`, `aad7ea7e` at 1440x810, `b106afba` at
+  0.6, `8df148d5` at 0.667, `d99fbeeb` at 0.25), and patches the game's dynamic-resolution store to fix the render
+  scale. Our 38-52 ms of GPU for the same frame is the emulator's translation cost, and that, not the upscaler, is what
+  separates 18 fps from 60.
+- Where the frame went before the merge, by `vk_gpu_profile=2`: GPU busy 38 ms of a 52 ms frame, 24 ms of it compute,
+  and 24-27 ms a frame in `vk_finish` waits at `surface.c` (the render-target readback path), which is the one change
+  that measured faster and had to be reverted.
+- The boot pays an AOT recompile after any runtime change: 196 units, about ten minutes the first time, about two
+  minutes once the unit cache holds them. Scripted presses must be written in presents (`300f:1`), not milliseconds,
+  or the recompile eats them.
+
+### The state to keep, and how not to break it
+
+The working configuration for this title, measured with the scripted run above and confirmed on screen: about **22 fps
+on the title screen and 17.9-18.6 fps in gameplay** (the Deku Tree), clean pixels, no exploding geometry, `resolution=1`,
+`astc_mode=0`, `tensor_standin=0`, `dlss_upscaler=1`, `dlss_render_size=0`, no mods in the data folder.
+
+Two traps cost a session's time each, so: **never run two instances of this title at once** on this Mac (two copies,
+even if one is a scripted test, leave about 3 fps each and look like a regression), and **`tensor_standin=1` is a black
+world for this title by design** (its stand-in copies a 1920x1080 picture into the chain's targets, and what the game
+presents is not those), so a black screen with `tensor_standin=1` is not a bug to chase.

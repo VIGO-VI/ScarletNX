@@ -7,10 +7,28 @@
 #include "nx/hle/hook/hook.h"
 #include "hle/hook/hooks.hook.h"
 #include "nx/hle/kernel/kernel.h"
+#include "nx/hle/hle.h" /* g_hle */
+#include "nx/hle/kernel/kernel_int.h"
 #include "nx/runtime/platform/log.h"
 
 #define DIAG_VABORT "_ZN2nn4diag6detail10VAbortImplEPKcS3_S3_iPKNS_6ResultEPKNS_2os17UserExceptionInfoES3_RSt9__va_list"
 
+
+#define DIAG_ABORT_RESULT "_ZN2nn4diag6detail5AbortEPKNS_6ResultE"
+/* The overload an assert reaches with a Result and no message. It stops the game with the Result as the break's
+   information and never returns. Its caller is what a crash report needs, and the frame-pointer walk of a crash cannot
+   name it: the address of the call is logged here, with the Result the assert checked and the caller's frame */
+void diag_result_abort(CPU* c, u64 result) {
+    u64 at = kernel_find_symbol_exact(DIAG_ABORT_RESULT);
+    GuestFn own = hook_original(at);
+    u64 fp = c->x[29];
+    LOG("nn::diag abort (Result) from lr %llx fp %llx (%llx %llx) with result %08x\n", (unsigned long long)c->x[30],
+        (unsigned long long)fp, fp ? (unsigned long long)snx_ld_le64(hook_host(c, fp)) : 0ull,
+        fp ? (unsigned long long)snx_ld_le64(hook_host(c, fp + 8)) : 0ull,
+        result ? snx_ld_le32(hook_host(c, result)) : 0);
+    if (!own) fatal("nn::diag::detail::Abort(Result) at %llx has no code of its own to run", (unsigned long long)at);
+    own(c, at);
+}
 /* the guest C string at a, cut to n - 1 bytes and its bytes outside printable ASCII as '?', or "none" for a null
    pointer. The SDK passes its own string literals; a pointer outside guest memory faults here as the function's own
    code would on it (crash.c reports it) */
@@ -35,6 +53,9 @@ void diag_abort(CPU* c, u64 condition, u64 function, u64 file, i32 line, u64 res
         u32 r = snx_ld_le32(hook_host(c, result));
         snprintf(res, sizeof res, "result 0x%x (error %04u-%04u)", r, 2000 + (r & 0x1ff), (r >> 9) & 0x1fff);
     }
+    /* the abort names what failed; the registers and the caller chain name who asked. A game far from the call that
+       broke it is otherwise a guess */
+    kernel_dump_regs(c);
     WARN("nn::diag abort: \"%s\" failed in %s (%s, line %d) with %s, message format \"%s\"\n",
          text(c, condition, cond, sizeof cond), text(c, function, func, sizeof func), text(c, file, path, sizeof path),
          line, res, text(c, format, fmt, sizeof fmt));

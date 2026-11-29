@@ -577,6 +577,7 @@ u32 kthread_create(u64 entry, u64 arg, u64 stack_top, int prio, int core, KThrea
     t->tls = tls_alloc_nl();
     klock_unlock();
 
+
     t->cpu.mem = g_mem;
     t->cpu.disp = g_disp;
     t->cpu.code_lo = g_code_lo;
@@ -629,10 +630,16 @@ static void thread_run(KThread* t, u64 pc) {
         while ((pc = t->cpu.pc) != 0);
     svc_exit_thread(t); /* its entry function returned: there is nothing to return to */
 }
+/* The game's generation this host thread runs: a load raises g_host.thread.gen, so every host thread of the game it
+   replaces ends at its next kthread_retire_check, however late that is, and the threads the load starts stamp the new
+   generation and go on. One flag would do neither: kept raised, it kills the threads the load starts; cleared, it lets
+   the old ones run on into the loaded game */
+static _Thread_local u32 t_gen;
 /* every kt_ix has a slot of counters */
 typedef char snx_check_guest_stats_slots[KTHREAD_MAX < GSTAT_SLOTS ? 1 : -1];
 static void thread_main(void* p) {
     KThread* t = (KThread*)p;
+    t_gen = __atomic_load_n(&g_host.thread.gen, __ATOMIC_SEQ_CST);
     t_hle.thread.cur = t;
     __atomic_store_n(&g_host.thread.host_tid[kt_ix(t) - 1], plat_tid(), __ATOMIC_RELAXED);
     guest_stats_thread_start(kt_ix(t));
@@ -707,6 +714,7 @@ int kthread_hold_point(KThread* t, int park) {
     klock_unlock();
     return 1;
 }
+int kthread_retiring(void) { return t_gen != __atomic_load_n(&g_host.thread.gen, __ATOMIC_ACQUIRE); }
 void kthread_block(KThread* t) {
     if (t) __atomic_store_n(&t->stopped, 1, __ATOMIC_SEQ_CST);
 }
@@ -715,6 +723,33 @@ void kthread_unblock(KThread* t) {
     __atomic_store_n(&t->stopped, 0, __ATOMIC_SEQ_CST);
     kthread_hold_point(t, PARK_RUN); /* rt_miss set the pc it goes on at */
 }
+/* A cancel latched for a thread's next wait belongs to a call in flight: the game's state does not hold it, and a
+   load that carried one would end that thread's first wait with Cancelled, which the SDK treats as fatal. The load
+   calls this once its threads are back */
+
+
+u32 kernel_clear_cancels(void) {
+    u32 i, n = 0;
+    pm_lock(&g_host.kernel.klock);
+    for (i = 0; i < KTHREAD_MAX; i++) {
+        KThread* t = &g_hle.thread.threads[i];
+        if (t->o.type != KO_THREAD) continue;
+        if (t->cancel) {
+            t->cancel = 0;
+            n++;
+        }
+        /* a wake with no wait to consume it is the tail of a call in flight: after a load it would be handed to the
+           thread's next wait, which never asked for it */
+        if (t->woken && t->wait_kind == 0) {
+            t->woken = 0;
+            t->wait_result = 0;
+            n++;
+        }
+    }
+    klock_unlock();
+    return n;
+}
+
 void kthread_commit(void) {
     KThread* t = kthread_cur();
     if (t) g_host.thread.committed[kt_ix(t) - 1] = 1;
@@ -749,7 +784,7 @@ int kthread_wait(PCond* c, PMutex* m, i64 timeout_ns) {
    them): the load raises retire, wakes every one, and counts them gone (nhost). What a thread held of g_hle (references,
    a pool slot) goes with the g_hle the load writes over, so a thread only lets go of the host lock it holds */
 void kthread_retire_check(PMutex* held) {
-    if (!__atomic_load_n(&g_host.thread.retire, __ATOMIC_ACQUIRE)) return;
+    if (t_gen == __atomic_load_n(&g_host.thread.gen, __ATOMIC_ACQUIRE)) return;
     if (held) pm_unlock(held);
     guest_stats_thread_end(kt_ix(kthread_cur()));
     __atomic_sub_fetch(&g_host.thread.nhost, 1, __ATOMIC_ACQ_REL);
@@ -759,7 +794,7 @@ int kernel_retire(int timeout_ms) {
     u64 t0 = plat_ns();
     u32 i;
     pm_lock(&g_host.kernel.klock);
-    __atomic_store_n(&g_host.thread.retire, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_host.thread.gen, 1u, __ATOMIC_ACQ_REL); /* every host thread of the old game now retires */
     for (i = 0; i < KTHREAD_MAX; i++) kt_notify(&g_hle.thread.threads[i]);
     klock_unlock();
     for (i = 0; i < KTHREAD_MAX; i++) {
@@ -772,13 +807,35 @@ int kernel_retire(int timeout_ms) {
     }
     while (__atomic_load_n(&g_host.thread.nhost, __ATOMIC_ACQUIRE) > 0) {
         if (plat_ns() - t0 >= (u64)timeout_ms * 1000000u) {
+            /* A thread blocked in a host wait runs no game code and holds nothing the load must wait for. Its wait may
+               not return for as long as its deadline allows, and a socket with no deadline never returns: end the load
+               anyway, and that thread takes its own retire check when its wait does return */
+            u32 busy = 0;
+            for (i = 0; i < KTHREAD_MAX; i++) {
+                KThread* t = &g_hle.thread.threads[i];
+                int st;
+                if (t->o.type == KO_NONE) continue;
+                st = __atomic_load_n(&t->stopped, __ATOMIC_ACQUIRE);
+                /* 1: blocked in a wait, 2: stopped at a hold point. Neither runs game code, so neither is work the load
+                   waits for: both end on their own retire check */
+                if (st == 1 || st == 2) continue;
+                busy++;
+                /* a load that fails has to name the thread it waited for, or the next session reads the count and
+                   guesses */
+                WARN("state: thread %u '%s' stopped=%d core=%d lr=%llx didn't stop for the load\n", i, t->name, st,
+                     __atomic_load_n(&t->on_core, __ATOMIC_ACQUIRE), (unsigned long long)t->cpu.x[30]);
+            }
+            if (!busy) {
+                LOG("state: %u threads stay blocked in a host wait and end after the load\n",
+                    __atomic_load_n(&g_host.thread.nhost, __ATOMIC_ACQUIRE));
+                return 0;
+            }
             WARN("state: %d guest threads didn't end within %d ms\n",
                  __atomic_load_n(&g_host.thread.nhost, __ATOMIC_ACQUIRE), timeout_ms);
             return -1;
         }
         plat_sleep_ns(1000000);
     }
-    __atomic_store_n(&g_host.thread.retire, 0, __ATOMIC_RELEASE);
     memset(g_host.thread.waiting_on, 0, sizeof g_host.thread.waiting_on);
     return 0;
 }
@@ -789,6 +846,7 @@ int kernel_retire(int timeout_ms) {
 static void thread_resume_main(void* p) {
     KThread* t = (KThread*)p;
     int park = t->park;
+    t_gen = __atomic_load_n(&g_host.thread.gen, __ATOMIC_SEQ_CST);
     SNX_THREAD_NAME(t->name[0] ? t->name : "guest");
     t_hle.thread.cur = t;
     __atomic_store_n(&g_host.thread.host_tid[kt_ix(t) - 1], plat_tid(), __ATOMIC_RELAXED);
@@ -886,6 +944,15 @@ void kernel_release(void) {
     FOR_LIVE_THREADS(t) kt_notify(t);
     pm_unlock(&g_host.kernel.pool_lk);
     klock_unlock();
+}
+/* the live threads that were running game code when the pause stopped them: a state taken at such an instant holds a
+   structure the game was in the middle of changing, which it cannot resume from */
+int kernel_running_count(void) {
+    int n = 0;
+    pm_lock(&g_host.kernel.klock);
+    FOR_LIVE_THREADS(t) if (t->park == PARK_RUN) n++;
+    pm_unlock(&g_host.kernel.klock);
+    return n;
 }
 #undef FOR_LIVE_THREADS
 

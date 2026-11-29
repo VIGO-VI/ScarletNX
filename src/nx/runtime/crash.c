@@ -168,6 +168,24 @@ void crash_report(void* host_pc, void* fault, int sig) {
         WARN("  thread %llu (%s)\n", (unsigned long long)t->id, t->name);
         if (fault && in_guest) kernel_dump_libc_fault(&t->cpu, guest); /* a copy the runtime ran for the game */
         kernel_dump_regs(&t->cpu);
+        if (g_settings.log_level >= 2) { /* the object a worker handler walked: its list at +0x1c8 yielded nothing where +0x250 is the sentinel, so the
+           dump shows which fields the game never initialised. */
+        if (t->cpu.x[19]) {
+            static const unsigned short offs[] = {
+                0x00, 0x08, 0x18, 0x40, 0x48, 0x50, 0x58, 0x60, 0x68,
+                0x1c0, 0x1c8, 0x1d0, 0x1d8, 0x248, 0x250, 0x258};
+            WARN("  object at x19 %#llx:\n", (unsigned long long)t->cpu.x[19]);
+            for (unsigned i = 0; i < sizeof offs / sizeof offs[0]; i++)
+                WARN("    +%03x: %016llx\n", offs[i],
+                     (unsigned long long)gr64(t->cpu.x[19] + offs[i]));
+        }
+        /* the object's +0x1c8 held 1, which reads as a held lock: name every thread and what it waits on */
+        kernel_dump_threads();
+        /* the call that returned null went through a PLT stub, so name the resolved imports it used */
+        WARN("  plt slots: %016llx %016llx %016llx %016llx\n",
+             (unsigned long long)gr64(0xde2f7c0), (unsigned long long)gr64(0xde2f7c8),
+             (unsigned long long)gr64(0xde2f7d0), (unsigned long long)gr64(0xde2f7d8));
+        } /* log_level >= 2: the object and the PLT slots */
     } else
         WARN("  on one of the runtime's threads, not the game's\n");
     if (mem_reserved()) {

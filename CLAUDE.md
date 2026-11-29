@@ -10,6 +10,10 @@ rules that sessions get wrong, and it points to the skills that hold the procedu
 
 ## Rules
 
+- **Standardize where possible.** One copy of a helper, one path for a case, one behaviour for a platform.
+  A second copy, a special case, or a platform branch is a debt that the next change pays. Platform neutrality
+  follows from this rule. A platform difference is the last resort. It lives in the platform layer, with a
+  budget in `tests/platform_scope.txt`.
 - **Claude files and agent messages use ASD-STE100.** CLAUDE.md, the Markdown files in `.claude/` and the memory
   files use Simplified Technical English. The prompts to subagents and the final reports of subagents also use it.
   The `ste100` skill gives the rules. Its checker runs in hooks on each edit, prompt and report, and in the ctest
@@ -18,6 +22,10 @@ rules that sessions get wrong, and it points to the skills that hold the procedu
   `recompiled/` (code, data, saves, logs) and shader or texture dumps stay local. Commit messages and docs can quote
   addresses, symbol names and short disassembly, but never extracted files. `.claude/hooks/guard.py` blocks the
   obvious ways.
+- **A test that repeats starts from a save state.** A load reaches gameplay in seconds, and a cold run takes minutes.
+  Use a state for each comparison, probe and rate, and start an investigation's later runs from one. If a fault repeats at
+  one moment, save a state shortly before that moment. The `snx-run` skill has the flags, the traps, what a state does not
+  hold, and the slots safety.
 - **A build is not a test.** To verify a runtime change, run the game (`snx-run` skill) through the scene that the
   change affects. The commit tells what you ran. If a change fixes a crash, run the game enough times to show that
   the game does not crash again. One good run does not prove the fix of an intermittent crash.
@@ -183,6 +191,12 @@ The skills in `.claude/skills/`:
   hooks run.
 - `game-tag`: the opaque tag that stands for a game in a commit message, an issue or a doc (`tools/game_tag.py`). It
   also checks a text for titles and title IDs.
+- `snx-manual`: the reference manuals of the ARM CPU, the Maxwell and Ampere GPUs and the NVN and NVN2 API, as
+  `scarletnx.github.io/manual` publishes them. Read it before you write a decoder, an emitter or an HLE service.
+
+When the owner asks to review the uncommitted work of a session, look for what the session learned that a later
+session would need again. Make it a skill, or add it to a skill that already covers the area. A lesson that stays in
+the conversation does not survive the next compact.
 
 The agents in `.claude/agents/` keep disassembly and logs out of the main context:
 
@@ -277,6 +291,10 @@ flourishes. This rule does not apply to code comments. The Claude files follow A
   before the next check reads the tips. CMake registers `gui_sdl_events` only when `NOT APPLE`, so the Mac builds
   `snx-test-gui-sdl` and runs it in no test. Run it by hand (`snx-build`, "The screen tests"). Then look at the frame
   that the check failed on.
+- `--compute=0` and a gate at the dispatch site are not the same experiment. The setting returns from `vkr_dispatch`
+  before `vk_dispatch` runs, so no setup happens. A gate inside the dispatch runs after the setup touches the arena, the mirror and the
+  descriptor set. A bisect that removed every dispatch still lost the device, while the setting did not.
+  Gate at the entry first, then move the gate inward step by step.
 - A GPU lockup on MoltenVK is not a descriptor-limit problem. The `gpuEvent` report says `firmware-detected lockup`. A
   set of each shader's own bindings did not stop it, and neither did `MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0`
   (`docs/hosts/apple.md` has the rates). Count the draws that a run skips before you trust a workaround. The runs that did

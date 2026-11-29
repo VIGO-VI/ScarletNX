@@ -79,6 +79,20 @@ void vk_ledger_heap(u32 owner, i64 delta) {
     if (owner < VK_OWN_N) add(&g_ledger.heap[owner], (u64)delta);
 }
 
+/* The memory the GPU holds, by owner, as one line: which owner grows is which path leaks, and a leak is where a
+   per-frame path lost its free. Only the owners that hold something are named */
+void vk_ledger_text(char* out, size_t size) {
+    size_t n = 0;
+    u32 i;
+    out[0] = 0;
+    for (i = 0; i < VK_OWN_N && n < size; i++) {
+        u64 device = get(&g_ledger.device[i]), host = get(&g_ledger.host[i]), heap = get(&g_ledger.heap[i]);
+        u64 bytes = device + host + heap;
+        if (!bytes || !k_owner[i]) continue;
+        n += (size_t)snprintf(out + n, size - n, "%s%s %llu", n ? ", " : "", k_owner[i], (unsigned long long)(bytes >> 20));
+    }
+}
+
 void vk_ledger_owner(u32 owner, u64* device, u64* host, u64* heap) {
     *device = get(&g_ledger.device[owner]);
     *host = get(&g_ledger.host[owner]);

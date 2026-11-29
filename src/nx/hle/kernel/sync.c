@@ -394,12 +394,16 @@ u32 svc_signal_addr(u64 addr, u32 type, i32 value, i32 count) {
             i32 waiting = 0;
             for (w = kt_at(*l); w; w = kt_at(w->next_waiter))
                 if (w->wait_addr == addr) waiting++;
-            if (!waiting)
+            /* The console's rule: a signal that reaches every waiter raises the word, and a signal with no waiter present
+               raises it too, which latches it for the next wait. Only a signal that leaves waiters queued lowers it. A light
+               event depends on both halves: its waiter consumes a 2 with a compare-and-swap, so a signal that arrives before
+               the wait must leave that 2 behind, and a signal that arrives while the waiter queues must raise 1 to 2. This
+               had the raise and the lowering the wrong way round, which a save state exposed: after a load the waiter is
+               already queued, so the lowering branch ran and the guest spun on a light event for ever */
+            if (count <= 0 || waiting <= count)
                 nv = (u32)value + 1u;
-            else if (count <= 0)
-                nv = (u32)value - 2u;
             else
-                nv = waiting <= count ? (u32)value - 1u : (u32)value;
+                nv = value ? (u32)value - 1u : 0u;
         }
         if (nv != (u32)value)
             word_cas(p, &cur, nv, 0);
@@ -442,6 +446,9 @@ static u32 sync_finish_nl(KThread* t, KObj* const* objs, u32 n, int woke, u32* o
             for (i = 0; i < n && !kobj_signaled(objs[i]); i++) {}
     }
     *out_idx = i < n ? i : ~0u;
+    if (R_SUCCEEDED(r) && i == n)
+        WARN_LIMIT(20, "kernel: a wait on %u object(s) woke with none to name (thread %llu, woke %d)\n",
+                   n, (unsigned long long)t->id, woke);
     return r;
 }
 /* svcWaitSynchronization (Eden's svc WaitSynchronization and KSynchronizationObject::Wait): up to 64 handles, none
@@ -452,6 +459,7 @@ static u32 sync_finish_nl(KThread* t, KObj* const* objs, u32 n, int woke, u32* o
    closing its handle meanwhile doesn't free it under the waiter; the references go after g_host.kernel.klock is let go, as the
    last one destroys the object */
 u32 svc_wait_sync(KThread* t, u64 hptr, u32 n, i64 timeout, u32* out_idx) {
+    const char* why = "early";
     u32 hs[64];
     KObj* objs[64];
     u32 i, r = 0;
@@ -477,11 +485,32 @@ u32 svc_wait_sync(KThread* t, u64 hptr, u32 n, i64 timeout, u32* out_idx) {
     }
     for (i = 0; i < n; i++)
         if (kobj_signaled(objs[i])) break;
-    if (i < n)
+    if (i < n) {
         *out_idx = i;
+    }
+    else if (n == 0) {
+        /* An SDK worker arms a shared MultiWait that another thread fills, so a wait with no object yet must block
+           until one arrives instead of refusing. This is the test of that: the runtime refused it, and the title
+           asserts on the refusal at 6.95 s. */
+        static u32 empty_waits;
+        u32 k = empty_waits++;
+        if (k < 20 || !(k & 0xFFFF))
+            WARN("kernel: WaitSynchronization with no handle yet, blocking (thread %llu '%s', %u times); pc %#llx lr %#llx\n",
+                 (unsigned long long)t->id, t->wait_name, k + 1, (unsigned long long)t->cpu.pc,
+                 (unsigned long long)t->cpu.x[30]);
+        t->woken = 0;
+        t->wait_kind = 1;
+        t->wait_svc = WAIT_SVC_SYNC;
+        t->wait_key = 0;
+        snprintf(t->wait_name, sizeof t->wait_name, "no handles");
+        sleep_nl(t, timeout);
+        r = t->woken ? (u32)t->wait_result : SNX_RC_SVC_TIMED_OUT;
+    }
     else if (!timeout)
         r = SNX_RC_SVC_TIMED_OUT;
     else if (t->cancel) {
+        why = "cancel";
+        WARN_LIMIT(20, "kernel: a wait of %u object(s) was cancelled for thread %llu\n", n, (unsigned long long)t->id);
         t->cancel = 0;
         r = SNX_RC_SVC_CANCELLED;
     } else {
@@ -495,10 +524,15 @@ u32 svc_wait_sync(KThread* t, u64 hptr, u32 n, i64 timeout, u32* out_idx) {
                         : "no handles");
         t->wait_tid = n && objs[0]->type == KO_THREAD ? ((KThread*)objs[0])->id : 0; /* a join */
         for (i = 0; i < n; i++) waiter_add(objs[i], t);
-        r = sync_finish_nl(t, objs, n, sleep_nl(t, timeout), out_idx);
+        int woke = sleep_nl(t, timeout);
+        r = sync_finish_nl(t, objs, n, woke, out_idx);
+        why = woke ? "woken" : "slept-until-timeout";
     }
     klock_unlock();
     for (i = 0; i < n; i++) kobj_unref(objs[i]);
+    if (n == 1 && g_settings.log_level >= 2)
+        WARN_LIMIT(40, "kernel: wait n=%u -> rc=%#x idx=%#x why=%s woke=%d result=%#x thread %llu\n",
+                   n, r, *out_idx, why, t->woken, t->wait_result, (unsigned long long)t->id);
     return r;
 }
 
@@ -528,11 +562,23 @@ void sync_resume(KThread* t) {
             break;
         case WAIT_SVC_CV: r = cv_finish_nl(t, sleep_nl(t, left)); break;
         case WAIT_SVC_ADDR: r = addr_finish_nl(t, sleep_nl(t, left)); break;
-        case WAIT_SVC_SYNC:
+        case WAIT_SVC_SYNC: {
+            u32 live = 0;
             n = (u32)t->nwaits; /* the objects in the order the game named them, each with the wait's reference */
-            for (i = 0; i < n; i++) objs[i] = kobj_at(t->waits[i]);
+            for (i = 0; i < n; i++) {
+                objs[i] = kobj_at(t->waits[i]);
+                if (objs[i]) live++;
+            }
+            /* A restored thread's wait can name handles that the state did not bring back. With none of them live the
+               wait would park forever, and the thread keeps the mutexes it owns while it parks: complete it as the
+               console completes a wait on a deleted handle, so the game takes its own recovery path */
+            if (n && !live) {
+                r = SNX_RC_SVC_INVALID_HANDLE;
+                break;
+            }
             r = sync_finish_nl(t, objs, n, sleep_nl(t, left), &idx);
             break;
+        }
         default: outputs = 0; break;
     }
     klock_unlock();

@@ -460,6 +460,18 @@ void unattended_exit(u64 hash, int w, int h) {
         fprintf(stderr, "\nframes=%d hash=%016llx %dx%d\n", frames_now(), (unsigned long long)hash, w, h);
     else
         fprintf(stderr, "\nframes=%d hash=%016llx\n", frames_now(), (unsigned long long)hash);
+    {
+        int secs = 0, at20 = 0, best = 0;
+        snx_frame_windows(&secs, &at20, &best);
+        fprintf(stderr, "fps: %d windows, %d at 20 fps or more (%.0f%%), best %d; mesh draws %d (at the renderer %d, on hardware %d, indirect %d, empty %d, render off %d)\n",
+                secs, at20, secs ? 100.0 * at20 / secs : 0.0, best,
+                __atomic_load_n(&g_mesh_draws, __ATOMIC_RELAXED),
+                (int)__atomic_load_n(&g_vk_mesh_draws, __ATOMIC_RELAXED),
+                (int)__atomic_load_n(&g_vk_mesh_drawn, __ATOMIC_RELAXED),
+                __atomic_load_n(&g_mesh_ind, __ATOMIC_RELAXED), __atomic_load_n(&g_mesh_bad, __ATOMIC_RELAXED),
+                __atomic_load_n(&g_mesh_off, __ATOMIC_RELAXED));
+        snx_mesh_report(stderr);
+    }
     ini_poll(1); /* the settings changed during the run, as a quit saves them */
     snx_save_before_exit();
     /* The same close as process_exit: it ends the frontend's open zone and lets the capture write. */

@@ -1066,6 +1066,7 @@ static u32 hid_shm(u64 size, const char* name) {
 void svc_hid_init(void) {
     int e, p;
     pm_init(&g_host.hid.lock);
+    pm_lock_announce(&g_host.hid.lock, "hid");
     g_hle.hid.shm = hid_shm(HS_HidSharedMemory, "hid");
     g_hle.hid.xpad_shm = hid_shm(0x1000, "hid:xpad lifo");
     g_hle.hid.six_shm = hid_shm(0x1000, "hid:six-axis lifo");

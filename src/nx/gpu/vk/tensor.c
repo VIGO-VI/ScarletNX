@@ -89,6 +89,8 @@ static int ts_init(void) {
 /* the picture the network sampled in this pass: the pass that saves it copies that one, not what the network would */
 void vk_tensor_remember(const Surf* in) {
     if (!g_settings.tensor_standin || !in || in->f.depth || in->f.is_int) return;
+    LOG_LIMIT(12, "tensor: the network sampled %ux%u at %llx (format %d), %llu bytes\n", in->w, in->h,
+              (unsigned long long)in->gva, (int)in->f.vk, (unsigned long long)in->size); /* TEMP measurement */
     g_ts.in = (TsInput){in->gva, in->size, in->f.vk};
 }
 
@@ -141,6 +143,11 @@ static VkDescriptorSet ts_set(VkImageView src, VkImageView dst) {
    one with no picture sampled before it */
 int vk_tensor_standin(VkCommandBuffer cb, Surf* out) {
     if (!g_settings.tensor_standin || !out || !ts_init()) return 0;
+    if (out->type != VK_IMAGE_VIEW_TYPE_2D || out->msaa || out->f.depth || out->f.is_int || out->f.stencil) {
+        LOG_LIMIT(8, "tensor: the pass saving %llx is not a 2D colour image, its own runs\n",
+                  (unsigned long long)out->gva); /* TEMP measurement */
+        return 0;
+    }
     if (out->type != VK_IMAGE_VIEW_TYPE_2D || out->msaa || out->f.depth || out->f.is_int || out->f.stencil) return 0;
     Surf* in = ts_input();
     if (!in || in == out) return 0;
@@ -155,6 +162,8 @@ int vk_tensor_standin(VkCommandBuffer cb, Surf* out) {
     VkImageView sv = vk_tex_view(in, VK_IMAGE_VIEW_TYPE_2D, 0, &identity, 0);
     VkImageView dv = vk_tex_storage_view(out, VK_IMAGE_VIEW_TYPE_2D);
     if (!sv || !dv) return 0;
+    LOG_LIMIT(24, "tensor: %ux%u at %llx stands in for the pass saving %ux%u at %llx\n", in->w, in->h,
+              (unsigned long long)in->gva, ow, oh, (unsigned long long)out->gva); /* TEMP measurement */
     VkDescriptorSet set = ts_set(sv, dv);
     if (!set) return 0;
     vk_render_end();

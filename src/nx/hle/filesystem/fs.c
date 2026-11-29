@@ -577,8 +577,11 @@ int fs_map_file(const char* path, PFileMap* map) {
     char host[FS_TREE_PATH_MAX];
     int r = -1;
     memset(map, 0, sizeof *map);
-    if ((map->data = mod_exefs(path, &map->size)) || (map->data = dump_exefs(path, &map->size))) {
-        /* a mod's, or read out of the dump: plat_file_unmap frees it */
+    if ((map->data = mod_exefs(path, &map->size))) {
+        map->heap = 1;
+        return 0;
+    }
+    if ((map->data = dump_exefs(path, &map->size))) {
         map->heap = 1;
         return 0;
     }

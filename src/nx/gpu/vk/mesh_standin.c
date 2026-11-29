@@ -32,6 +32,10 @@ static struct {
 static u32* ms_vertex_spirv(const ShaderInfo* si, size_t* words) {
     SpvEmitter e;
     spv_emit_init(&e, 1024);
+    /* the GLSL.std.450 set the corner clamp below reads: without its import the OpExtInst names set id 0, which is not
+       SPIR-V (spirv-val: "Id is 0"), and every driver refuses the module (KosmicKrisp: VK_ERROR_UNKNOWN from
+       spirv_to_nir, which drops the world's draws) */
+    e.glsl = spv_emit_glsl450_import(&e);
     spv_emit_shader_capability(&e);
     u32 f = spv_emit_type_f32(&e), u = spv_emit_type_u32(&e), v4 = spv_emit_type_vec4(&e, f);
     u8 gens[33];

@@ -77,6 +77,8 @@ int kthread_live_count(void);
 /* a thread with no reference: the first handle takes one, as its host thread does from its start to its exit. 0, or
    the result svcCreateThread answers, with *out NULL */
 u32 kthread_create(u64 entry, u64 arg, u64 stack_top, int prio, int core, KThread** out);
+u32 kernel_clear_cancels(void);
+u32 kernel_runnable(void); /* the live threads that can run (thread.c) */ /* a latched cancel does not cross a save (thread.c) */
 /* h, the thread's own handle, where the thread finds it in its TLS (thread.c) */
 void kthread_set_own_handle(KThread* t, u32 h);
 /* 0, or InvalidState for a thread that has started already: only one call starts it */
@@ -240,9 +242,11 @@ typedef struct {
     /* kernel_core_watch's, on the frontend's thread: the flag time it last told of per core, and its lines so far */
     u64 preempt_said[NCORES];
     u32 preempt_lines;
-    /* a save state's load (thread.c): the guest threads' host threads running, retire asking them to end, and the
-       service wait each is in (kthread_wait), where it is woken to */
-    int nhost, retire;
+    /* a save state's load (thread.c): the guest threads' host threads running, the game's generation, which a load raises
+       so that the host threads of the game it replaces end, and the service wait each is in (kthread_wait), where it is
+       woken to */
+    int nhost;
+    u32 gen;
     struct {
         PCond* c;
         PMutex* m;

@@ -4,6 +4,8 @@
    going on where they were. The frontend's thread calls both */
 #ifndef SNX_STATE_H
 #define SNX_STATE_H
+/* the loads this process has done: a request logged with a higher number than the last load line's came after it */
+extern unsigned g_state_loads;
 #include "nx/runtime/state_file.h"
 #include <stddef.h>
 

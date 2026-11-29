@@ -40,6 +40,9 @@ hook memset(void* dst out[size], i32 value, u64 size) -> void* = hook_memset pur
 # it, then its own code, which stops the game as it would
 family diag
 hook _ZN2nn4diag6detail10VAbortImplEPKcS3_S3_iPKNS_6ResultEPKNS_2os17UserExceptionInfoES3_RSt9__va_list(const char* condition, const char* function, const char* file, i32 line, const u32* result, addr exception, const char* format, addr args) = diag_abort
+hook _ZN2nn4diag6detail5AbortEPKNS_6ResultE(const u32* result) = diag_result_abort
+# The overload an assert reaches when it has a Result and no message: it is what most aborts end in, so its
+# caller is the line a crash report needs
 
 # nn::codec's hardware Opus decoder of the Ounce's SDK (codec.c), which its SDK runs on the audio DSP through
 # nn::codec::hwacod: decoded here with the service's FFmpeg decoder (audio.c), each packet as it is enqueued

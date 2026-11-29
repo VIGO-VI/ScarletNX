@@ -154,6 +154,13 @@ void pm_lock_announce(PMutex* m, const char* name) {
     __atomic_store_n(&g_pm_npending, PM_PENDING, __ATOMIC_RELEASE);
 }
 static PmNamed* pm_named(const PMutex* m) { return __atomic_load_n(&m->tracy, __ATOMIC_ACQUIRE); }
+/* the announced name of a lock, for a report that would otherwise print its address */
+const char* pm_lock_name(const PMutex* m) {
+    unsigned n = __atomic_load_n(&g_pm_npending, __ATOMIC_ACQUIRE);
+    for (unsigned i = 0; i < n && i < PM_PENDING; i++)
+        if (g_pm_pending[i].m == m) return g_pm_pending[i].name;
+    return NULL;
+}
 
 #if defined(_WIN32)
 /* ================================================================ mutexes */

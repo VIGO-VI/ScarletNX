@@ -49,7 +49,9 @@ typedef struct {
     void (*try_lock)(void* l, int acquired);
 } PmTracy;
 void pm_tracy_register(const PmTracy* t);
-void pm_lock_announce(PMutex* m, const char* name); /* names a lock; from then on its locks report */
+void pm_lock_announce(PMutex* m, const char* name);
+/* the name a lock was announced with, or NULL. The gap a stall report reads: an offset names nothing */
+const char* pm_lock_name(const PMutex* m); /* names a lock; from then on its locks report */
 /* A thread blocked in pm_lock on a mutex another thread holds, or waiting on a condition variable with it (cond 1), for
    a hang report: the host thread, the mutex and the caller's address. A lock taken at once notes nothing */
 typedef struct {

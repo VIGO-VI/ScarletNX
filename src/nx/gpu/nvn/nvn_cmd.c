@@ -507,6 +507,20 @@ static void ctl_look(u64 cb) {
     t->seen = t->cursor;
 }
 
+/* A state names the page this process's empty recording had, and the game's own command buffers hold the address that
+   recording returned. The page is made again at that address, so those handles resolve: it holds one END record and
+   nothing else, so this is exact. 0 when the address is taken here, which makes a new page instead */
+u64 nvn_empty_recording_restore(u64 at) {
+    if (!at) return 0;
+    pm_lock(&g_nvn.cmd.lock);
+    if (!mem_user_mapped(at, 0x1000) && mem_map(at, 0x1000, MS_KERNEL, PERM_RW))
+        at = 0;
+    else
+        put_hdr(at, OP_END, 8, 0);
+    pm_unlock(&g_nvn.cmd.lock);
+    return at;
+}
+
 /* the runtime's one recording without records: an END */
 static u64 empty_recording(void) {
     u64 at;
@@ -749,6 +763,14 @@ static u64 alloc_rec(CPU* c, u64 cb, u32 op, u32 size, u32 cost) {
     if (!o->lent && (!o->cur || o->cur + size > o->origin + o->used)) divert(cb, size);
     if (o->lent && o->cur + size + OP_RESERVE > area_end(o)) spill_next(cb, size);
     at = o->cur;
+    /* A record appended after EndRecording is past the piece's END, and a walk stops at the END: the command is recorded
+       and never dispatched. It is the shape in which this game's mesh draws are lost, so name it where it happens */
+    if (o->recording == 0 && o->cur && op == OP_DRAW_MESH) {
+        static unsigned long told;
+        if (told++ < 8)
+            fprintf(stderr, "nvn: a mesh draw is recorded after command buffer %#llx ended, at %#llx\n",
+                    (unsigned long long)cb, (unsigned long long)at);
+    }
     o->cur += size;
     put_hdr(at, op, size, cost);
     if (o->recording == 2) { /* the recording's first record is its handle */
@@ -932,6 +954,14 @@ void nvn_CommandBufferSetGeometryProcessingMode(CPU* c, u64 cb, i32 mode) {
 /* The Ounce's mesh draws (OP_DRAW_MESH). cost: the bytes of the driver's macro call (docs/platforms/nx/ounce.md) */
 static void draw_mesh(CPU* c, u64 cb, i32 first, i32 count, u32 cost) {
     NvnPDrawMesh d = {0};
+    {
+        static u64 last;
+        static unsigned shown;
+        if (cb != last && shown++ < 4) {
+            last = cb;
+            fprintf(stderr, "nvn: mesh records go into cb %#llx\n", (unsigned long long)cb);
+        }
+    }
     d.first = first;
     d.count = count;
     memcpy(GP(rec(c, cb, OP_DRAW_MESH, offsetof(NvnPDrawMesh, ind), cost)), &d, offsetof(NvnPDrawMesh, ind));
@@ -946,7 +976,16 @@ static void draw_mesh_indirect(CPU* c, u64 cb, u32 form, u64 ind, u64 count, i32
     d.mdi_stride = stride > 0 && stride <= 0x7fffffff ? (i32)stride : 0;
     memcpy(GP(rec(c, cb, OP_DRAW_MESH, sizeof d, cost)), &d, sizeof d);
 }
-void nvn_CommandBufferDrawMeshTasks(CPU* c, u64 cb, i32 first, i32 count) { draw_mesh(c, cb, first, count, 12); }
+int g_mesh_draws; /* the mesh task draws the game issued, for a run's report */
+int g_mesh_off;   /* those dropped because the renderer had rendering off at that point */
+int g_mesh_bad;   /* those the decode rejected as an empty or negative range */
+int g_mesh_drawn; /* those that reached the renderer */
+int g_mesh_ind;   /* those that took the indirect form */
+int g_mesh_seen;  /* OP_DRAW_MESH records the puller walked */
+void nvn_CommandBufferDrawMeshTasks(CPU* c, u64 cb, i32 first, i32 count) {
+    __atomic_add_fetch(&g_mesh_draws, 1, __ATOMIC_RELAXED); /* draws, not task groups */
+    draw_mesh(c, cb, first, count, 12);
+}
 /* the hardware draws x y z groups in a row, and the program finds its own index in them */
 void nvn_CommandBufferDrawMeshTasks3D(CPU* c, u64 cb, i32 x, i32 y, i32 z) {
     u64 n = x > 0 && y > 0 && z > 0 ? (u64)x * (u64)y * (u64)z : 0;

@@ -21,6 +21,7 @@
 #include "nx/runtime/options.h"
 #include "nx/gpu/renderer.h"
 #include "nx/memory/own.h"
+#include "nx/memory/mem.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/runtime/clock.h"
 #include "nx/runtime/platform/log.h"
@@ -52,13 +53,39 @@ u32 nvn_replay_shown_syncpt(void) { return g_nvn.replay.shown; }
 typedef void (*RecordFn)(void* ctx, u32 op, u64 payload, u32 size);
 /* each record of the recording at p, in order: a JUMP continues in another segment, a CALL runs another recording,
    the recording's last record (or the empty recording's END) returns */
+static u64 g_walk_lo, g_walk_hi; /* the address range the current submission's walk covered */
+static unsigned g_ops_seen[OP_COUNT_], g_ops_walks; /* the op mix of the walks so far */
+/* a handle that names a flattened snapshot's records: those are the runtime's buffer, and GP() maps the handle onto
+   it, so the question of whether a guest page is mapped does not apply */
+/* whether p is inside the snapshot of the job being replayed: a resumed record must be, and nothing else may be read
+   through GP on its word */
+static int in_job_snapshot(const NvnJob* j, u64 p) {
+    return j->snapshot && j->snapshot_len && p >= j->handles[0] && p < j->handles[0] + j->snapshot_len;
+}
+static int in_snapshot(u64 p) {
+    u32 i;
+    for (i = 0; i < NVN_JOBS; i++) {
+        const NvnJob* j = &g_nvn.replay.jobs[i];
+        if (j->snapshot && j->snapshot_len && p >= j->handles[0] && p < j->handles[0] + j->snapshot_len) return 1;
+    }
+    return 0;
+}
 static void walk(u64 p, RecordFn fn, void* ctx, int depth, int sync_only) {
+    if (depth == 0 && !g_walk_lo) g_walk_lo = p;
     if (depth > 8) fatal("nvn: recordings call each other more than 8 deep (at %llx)", (unsigned long long)p);
     u32 prev = OP_BEGIN;
     u64 start = p, piece = p; /* piece: where the records walked now start, its handle or the last JUMP's target */
     for (;;) {
         NvnRecHdr h;
         u32 op;
+        /* A record chain the game left without an end, or a jump into memory it has unmapped since, must not be read:
+           the words after it are not records, and reading them turns garbage into a payload the decode then
+           dereferences (a mesh draw did exactly that and crashed the game). */
+        if (!mem_user_mapped(p, sizeof h) && !in_snapshot(p)) {
+            LOG_LIMIT(4, "nvn: the recording at %llx is not mapped: the walk ends there\n",
+                      (unsigned long long)p);
+            return;
+        }
         /* the submitting game thread, without the renderer's lock: what the GPU holds of the record lands first */
         if (own_any()) own_acquire(p, sizeof h);
         memcpy(&h, GP(p), sizeof h);
@@ -72,7 +99,15 @@ static void walk(u64 p, RecordFn fn, void* ctx, int depth, int sync_only) {
                   (unsigned long long)p, prev, op, h.size, where);
         }
         prev = op;
-        if (op == OP_END) return;
+        if (p + h.size > g_walk_hi) g_walk_hi = p + h.size;
+        if (op == OP_END) {
+            /* Where a piece ends, against where the game recorded its mesh draws: a record past the end is never walked,
+               which is the shape in which a mesh draw is recorded and never dispatched */
+            static unsigned long told;
+            if (told++ < 60)
+                fprintf(stderr, "nvn: the walk ends at %#llx\n", (unsigned long long)p);
+            return;
+        }
         if (op == OP_JUMP || op == OP_CALL) {
             u64 to = gr64(p + 8);
             /* A game may record over a recording while another of its threads still submits it: the console's GPU
@@ -244,6 +279,7 @@ static void effects(NvnReplayQueue* q) {
     st->nfx = 0;
 }
 static void replay(void* ctx, u32 op, u64 payload, u32 size) {
+    if (op == OP_DRAW_MESH) __atomic_add_fetch(&g_mesh_seen, 1, __ATOMIC_RELAXED);
     NvnReplayQueue* q = ((Replay*)ctx)->q;
     switch (op) {
         case OP_FENCE_SYNC: effect(FX_FENCE, 0, NULL, 0); break;
@@ -320,10 +356,18 @@ static int replay_records(NvnJob* j, NvnReplayQueue* q) {
                 continue;
             }
             NvnRecHdr h;
+            /* A pc the state restored can name no snapshot of this process: the read below goes through GP, which
+               would dereference whatever lies there. Such a record ends the walk, as an unmapped one does in walk() */
+            if (!mem_user_mapped(pc, sizeof h) && !in_job_snapshot(j, pc)) {
+                LOG_LIMIT(4, "nvn: a resumed record at %#llx is outside its job's snapshot: the walk ends there\n",
+                          (unsigned long long)pc);
+                return 1;
+            }
             if (own_any()) own_acquire(pc, sizeof h);
             memcpy(&h, GP(pc), sizeof h);
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             u32 op = NVN_REC_OP(h.op);
+            if (op < OP_COUNT_) g_ops_seen[op]++;
             if (op >= OP_COUNT_ || h.size < 8 || (h.size & 7))
                 fatal("nvn: invalid resumed record at %llx: op %u size %u after %u", (unsigned long long)pc, op, h.size,
                       j->cursor[level].previous);
@@ -350,6 +394,17 @@ static int replay_records(NvnJob* j, NvnReplayQueue* q) {
             j->cursor[level].previous = op;
             j->cursor[level].pc = h.op & NVN_REC_LAST ? 0 : pc + h.size;
             if (op == OP_END) {
+                /* The op mix of the first walks: a record kind that never appears here is one the GPU thread never
+                   reaches, whatever the CPU-side walk's address span says */
+                if (g_ops_walks < 40) {
+                    fprintf(stderr, "nvn: walk %#llx..%#llx dispatched:", (unsigned long long)j->cursor[0].piece,
+                            (unsigned long long)pc);
+                    for (u32 k_ = 0; k_ < OP_COUNT_; k_++)
+                        if (g_ops_seen[k_]) fprintf(stderr, " op%u x%u", k_, g_ops_seen[k_]);
+                    fprintf(stderr, "\n");
+                }
+                g_ops_walks++;
+                memset(g_ops_seen, 0, sizeof g_ops_seen);
                 j->depth--;
                 continue;
             }
@@ -415,6 +470,14 @@ static int settled(void) {
 }
 static int run(void* arg) {
     NvnJob* j = (NvnJob*)arg;
+    /* A slot a state restored with no queue is not a submission of any queue's: the state's unused slots carry no queue
+       and a kind, and indexing q[-1] for one walked off the array (a host fault at 0xfffffffe... after a load). Such a
+       job is released, not run */
+    if (j->kind != JOB_SETTLE && (j->queue < 1 || j->queue > NVN_QUEUES)) {
+        LOG_LIMIT(4, "nvn: a job of kind %u names queue %u, which no queue has: released\n", j->kind, j->queue);
+        j->queue = 0;
+        return 1;
+    }
     NvnReplayQueue* q = j->kind == JOB_SETTLE ? NULL : &g_nvn.replay.q[j->queue - 1]; /* JOB_SETTLE is no queue's */
     switch (j->kind) {
         case JOB_SUBMIT: {
@@ -506,19 +569,39 @@ void nvn_replay_submit(u32 queue, u32 n, u64 handles, u64* ready, u32* shown) {
     p.shown = *shown;
     p.ready = *ready;
     for (i = 0; i < n; i++) j->handles[i] = gr64(handles + 8 * (u64)i);
+    { /* the buffers this submission walks, to compare with where the game recorded its mesh draws */
+        static unsigned long traced;
+        if (traced++ < 60) {
+            fprintf(stderr, "nvn: submit %u buffer(s):", n);
+            for (i = 0; i < n && i < 4; i++)
+                fprintf(stderr, " %#llx", (unsigned long long)j->handles[i]);
+            fprintf(stderr, "\n");
+        }
+    }
     /* what the CPU wrote before the submission is for its work to see: the renderer's caches check guest memory
        again (gpu.c does the same before a GPFIFO job) */
     if (g_renderer->mem_may_have_changed) g_renderer->mem_may_have_changed();
     pm_lock(&g_nvn.replay.lock);
     /* Every header and nested call is still read: the guest can rewrite command memory between submissions.
        Only waits and fences affect promises, so ordinary records need no callback in this pass. */
-    for (i = 0; i < n; i++) walk(j->handles[i], promise, &p, 0, 1);
+    for (i = 0; i < n; i++) {
+        g_walk_lo = 0;
+        g_walk_hi = 0;
+        walk(j->handles[i], promise, &p, 0, 1);
+        {
+            static unsigned long traced;
+            if (traced++ < 60)
+                fprintf(stderr, "nvn: walked %#llx..%#llx\n", (unsigned long long)g_walk_lo,
+                        (unsigned long long)g_walk_hi);
+        }
+    }
     if (p.has_wait) {
         Snapshot s = {.waits = p.waits, .nwaits = p.nwaits};
         for (i = 0; i < n; i++) walk(j->handles[i], snapshot, &s, 0, 0);
         snapshot(&s, OP_END, 0, 0);
         if (s.wait != p.nwaits) fatal("nvn: command memory changed its sync waits during submission");
         j->snapshot = s.data;
+        j->snapshot_len = (u32)s.size;
         j->handles[0] = (u64)(uintptr_t)s.data - (u64)(uintptr_t)g_mem;
         j->n = 1;
     }
@@ -590,6 +673,23 @@ void nvn_replay_finish_all(void) {
     pm_unlock(&st->lock);
     syncpt_wait(id, value, -1);
 }
+/* The state's pending jobs, queued for the GPU thread again in the order they were submitted: the queue entries
+   themselves are the process's, so a load recreates them from the table the state carries */
+void nvn_replay_requeue(void) {
+    NvnJob* order[NVN_JOBS];
+    u32 i, j, n = 0;
+    for (i = 0; i < NVN_JOBS; i++) {
+        NvnJob* job = &g_nvn.replay.jobs[i];
+        if (!job->queue || job->queue > NVN_QUEUES) continue;
+        for (j = n; j > 0 && order[j - 1]->serial > job->serial; j--) order[j] = order[j - 1];
+        order[j] = job;
+        n++;
+    }
+    pm_lock(&g_nvn.replay.lock);
+    for (i = 0; i < n; i++) gpu_call_poll(run, order[i], order[i]->queue - 1);
+    pm_unlock(&g_nvn.replay.lock);
+}
+
 u32 nvn_replay_present(u32 queue, const NvnReplayPresent* p, u32* shown) {
     u32 value;
     pm_lock(&g_nvn.replay.lock);

@@ -40,6 +40,7 @@ void vi_show_buffer(u32 nvmap_id, u32 offset, u32 w, u32 h, u32 pitch, u32 layou
                                known ? __atomic_load_n(&g_pace.released_ns[slot], __ATOMIC_RELAXED) : 0,
                                known ? __atomic_load_n(&g_pace.period_ns[slot], __ATOMIC_RELAXED) : 0, 0);
     __atomic_add_fetch(&g_frames, 1, __ATOMIC_RELAXED);
+    snx_frame_sample(); /* the one-second windows, for the share at 20 fps or more */
     cheats_frame(); /* the cheats run once per frame shown, as dmnt's run on the console */
     SNX_FRAME_MARK();
 }
@@ -107,4 +108,30 @@ void present_pace(u32 interval, int slot) {
     if (next > now) plat_sleep_ns((i64)(next - now));
     SNX_PLOT("present pace ms", (double)(plat_ns() - started) / 1e6);
     released(slot, fps == SNX_FPS_GAME ? period : 0);
+}
+
+/* The one-second windows of a run, so a report can say how many reached 20 fps. Wall time, from the first present. */
+#define SNX_FPS_WINDOWS 4096
+static u32 g_fps_window[SNX_FPS_WINDOWS];
+static u64 g_fps_t0;
+void snx_frame_sample(void) {
+    u64 now = plat_ns();
+    if (!g_fps_t0) g_fps_t0 = now;
+    u64 s = (now - g_fps_t0) / 1000000000ull;
+    if (s >= SNX_FPS_WINDOWS) s = SNX_FPS_WINDOWS - 1;
+    __atomic_add_fetch(&g_fps_window[s], 1, __ATOMIC_RELAXED);
+}
+/* s: the windows that had a frame, w: those at 20 fps or more, best: the fastest window */
+void snx_frame_windows(int* s, int* w, int* best) {
+    int secs = 0, good = 0, top = 0;
+    for (int i = 0; i < SNX_FPS_WINDOWS; i++) {
+        u32 n = __atomic_load_n(&g_fps_window[i], __ATOMIC_RELAXED);
+        if (!n) continue;
+        secs++;
+        if ((int)n >= 20) good++;
+        if ((int)n > top) top = (int)n;
+    }
+    *s = secs;
+    *w = good;
+    *best = top;
 }

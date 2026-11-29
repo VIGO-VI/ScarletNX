@@ -415,6 +415,9 @@ void gpu_call(void (*fn)(void*), void* arg, const u32* chans, u32 nchans);
 /* Cooperative calls return 0 while waiting and 1 when complete. A lane's calls stay ordered; other lanes and
    ordinary calls can run while it waits. The callback owns its resume cursor. Lane is in [0,63]. */
 void gpu_call_poll(int (*fn)(void*), void* arg, u32 lane);
+/* The arguments of the cooperative calls a state recreates (the NVN jobs): the save skips one whose argument is in
+   [lo, hi), and the owner queues it again after a load */
+void gpu_set_coop_range(const void* lo, const void* hi);
 /* a verify channel with its id (from GPU_VERIFY_ID), reset as a new channel is, and freed; and a word of its stream,
    decoded at once: its 3D engine's methods only, the puller's binds, and the 3D engine's held constants and draw
    flushed before any other engine's method, as method_call does. On the GPU thread */

@@ -19,6 +19,7 @@
    clock (nvn_now) goes on from where the state left it, as the times in the game's syncs, queues and windows count
    on it */
 #include "nx/gpu/nvn/nvn_state.h"
+#include "nx/memory/mem.h"
 #include "nx/gpu/draw_state.h"
 #include "nx/gpu/renderer.h"
 #include "nx/runtime/platform/plat.h"
@@ -28,10 +29,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define NVN_STATE_VERSION 3 /* 3: the programs' early test flags */
+#define NVN_STATE_VERSION 4 /* 4: a pending submission's captured bytes and their length */
 /* the heap memory g_nvn's members own, after it: g_nvn.object's program metadata and linkage maps, and the blocks the
    small store of g_nvn.cmd was given back */
-enum { NH_END, NH_XFB, NH_TESS, NH_SUBPROGRAM, NH_SUBLINKAGE, NH_SMALL, NH_EARLY_Z };
+enum { NH_END, NH_XFB, NH_TESS, NH_SUBPROGRAM, NH_SUBLINKAGE, NH_SMALL, NH_EARLY_Z, NH_SNAPSHOT };
 /* the most entries a state's heap array may hold: far above what a game makes (one program's metadata each) */
 #define NH_MAX (1u << 24)
 
@@ -88,10 +89,14 @@ int nvn_state_save(StateIo* io, char* why, size_t whysize) {
             continue;
         }
         if (queue) {
+            const NvnJob* j = &g_nvn.replay.jobs[i];
+            if (j->kind != 0) continue; /* a fence, a present or a destroy holds its own fields, no command bytes */
+            if (j->snapshot && j->snapshot_len) continue; /* a submission's bytes go with the state, so it resumes */
             snprintf(why, whysize,
-                     "the game's NVN queue %u has work waiting on the GPU for a sync, an event or another queue's "
-                     "present, which states don't hold yet",
-                     queue);
+                     "the game's NVN queue %u has work waiting on the GPU (job %u, kind %u, waiting %u, snapshot %s, "
+                     "depth %u at %#llx), which states don't hold yet",
+                     queue, i, j->kind, j->waiting, j->snapshot ? "yes" : "no", j->depth,
+                     (unsigned long long)j->cursor[0].pc);
             return -1;
         }
     }
@@ -121,6 +126,10 @@ int nvn_state_save(StateIo* io, char* why, size_t whysize) {
     for (i = 0; i < NVN_SMALL_CLASSES; i++) {
         const NvnSmallClass* k = &g_nvn.cmd.small[i];
         if (k->n) r |= heap_put(io, NH_SMALL, i, k->given + k->first, (u64)k->n * sizeof *k->given);
+    }
+    for (i = 0; i < NVN_JOBS; i++) {
+        const NvnJob* j = &g_nvn.replay.jobs[i];
+        if (j->snapshot && j->snapshot_len) r |= heap_put(io, NH_SNAPSHOT, i, j->snapshot, (u64)j->snapshot_len);
     }
     r |= io_put32(io, NH_END);
     pm_unlock(&g_nvn.object.xfb_lock);
@@ -194,9 +203,12 @@ static int cmd_ok(NvnCmdState* c) {
    numbers them, and the retired ones all zero, as the runtime finds a free queue */
 static int replay_ok(NvnReplayState* r) {
     u32 i;
-    for (i = 0; i < NVN_JOBS; i++)
-        if (r->jobs[i].queue) return 0;
-    memset(r->jobs, 0, sizeof r->jobs);
+    /* A submission in flight at the save is kept: its captured bytes came with the state, and the GPU thread finds it
+       by its queue as it finds any other. What waited on the game waits for the same event after the load */
+    for (i = 0; i < NVN_JOBS; i++) {
+        const NvnJob* j = &r->jobs[i];
+        if (j->queue && j->kind == 0 && !j->snapshot) return 0; /* 0: JOB_SUBMIT */
+    }
     for (i = 0; i < NVN_QUEUES; i++) {
         NvnReplayQueue* q = &r->q[i];
         if (!q->syncpt)
@@ -274,6 +286,28 @@ NvnStaged* nvn_state_parse(StateIo* io) {
                 k->cap = k->n;
                 break;
             }
+            case NH_SNAPSHOT: {
+                NvnJob* j = slot < NVN_JOBS ? &n->replay.jobs[slot] : NULL;
+                u8* buf;
+                u64 old, at;
+                if (!j || j->snapshot || !size || size > (64u << 20) || !(buf = (u8*)malloc((size_t)size)) ||
+                    io_get(io, buf, size))
+                    goto bad;
+                old = j->handles[0]; /* where the capture's base was when it was built */
+                j->snapshot = buf;
+                j->snapshot_len = (u32)size;
+                j->handles[0] = (u64)(uintptr_t)buf - (u64)(uintptr_t)g_mem;
+                if (j->handles[0] != old)
+                    for (at = 0; at < size;) {
+                        NvnRecHdr h;
+                        if (at + sizeof h > size) goto bad;
+                        memcpy(&h, buf + at, sizeof h);
+                        if (h.size < sizeof h || at + h.size > size) goto bad;
+                        nvn_record_relocate(j->handles[0] + at, old + at, h.op, h.size);
+                        at += h.size;
+                    }
+                break;
+            }
             default: goto bad;
         }
     }
@@ -322,11 +356,51 @@ void nvn_state_install(NvnStaged* s) {
     n->loader = g_nvn.loader;
     n->object.xfb_lock = g_nvn.object.xfb_lock;
     n->cmd.lock = g_nvn.cmd.lock;
+    /* The ounce programs' records are this process's heap, not the game's: the state's pointer names the saving process's
+       array, and reading it after a load faults in nvn_program_c0. They are made again as programs are registered */
+    n->object.ounce = NULL;
+    n->object.nounce = 0;
+    n->object.ounce_capacity = 0;
+    /* the empty recording's page is the runtime's own, and the game's command buffers hold its address: it is made again
+       at that address, so a handle the state restored resolves to the END record it named */
+    n->cmd.empty = nvn_empty_recording_restore(n->cmd.empty);
     n->replay.lock = g_nvn.replay.lock;
     n->copy.read_lock = g_nvn.copy.read_lock;
     n->queue.clock = (i64)(s->now - plat_ns()); /* nvn_now() is the state's now from here */
     memcpy(&g_nvn, n, sizeof g_nvn);
+    /* A waiting submission's records were flattened into the runtime's buffer and their payloads relocated to the
+       handle the state saved: `snapshot - g_mem` in the saving process. The parsed bytes are that buffer here, so the
+       handle is recomputed from it exactly as nvn_replay.c does, and every record is relocated from the old handle */
+    for (i = 0; i < NVN_JOBS; i++) {
+        NvnJob* jb = &g_nvn.replay.jobs[i];
+        u64 at, old;
+        size_t off;
+        if (!jb->snapshot || !jb->snapshot_len) continue;
+        old = jb->handles[0];
+        at = (u64)(uintptr_t)jb->snapshot - (u64)(uintptr_t)g_mem;
+        if (at != old)
+            for (off = 0; off + sizeof(NvnRecHdr) <= jb->snapshot_len;) {
+                NvnRecHdr h;
+                memcpy(&h, jb->snapshot + off, sizeof h);
+                if (!h.size || off + h.size > jb->snapshot_len) break;
+                nvn_record_relocate(at + off, old + off, NVN_REC_OP(h.op), h.size);
+                off += h.size;
+            }
+        jb->handles[0] = at;
+        jb->n = 1;
+    }
     free(s);
+    /* A job whose handle is a snapshot's while the snapshot itself did not come back cannot resume it: it would walk
+       memory that is not a recording. Such a handle is given up, and the job resumes from no submission */
+    for (i = 0; i < NVN_JOBS; i++) {
+        NvnJob* jb = &g_nvn.replay.jobs[i];
+        if (!jb->handles[0] || (jb->snapshot && jb->snapshot_len)) continue;
+        fprintf(stderr, "state: job %u names a snapshot at %#llx but holds none: the handle is dropped\n", i,
+                (unsigned long long)jb->handles[0]);
+        jb->handles[0] = 0;
+        jb->n = 0;
+    }
+    nvn_replay_requeue(); /* the state's pending jobs, queued for the GPU thread again */
 }
 
 /* the types nvn_state_save writes as raw bytes: g_nvn, whose walk takes in its structs but not its arrays, and the

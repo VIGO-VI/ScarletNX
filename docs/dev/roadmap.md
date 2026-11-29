@@ -26,6 +26,16 @@ Implemented: Clang/CMake, Linux/Windows CI, SDL3/Vulkan, shader caches, componen
 - **Updates and DLC:** checked with synthetic dumps and a homebrew game laid out as an update with DLCs, not yet with
   a real game's update or DLC: an update's Patch RomFS read at run time, and a game's own aoc:u calls.
 - **Host:** vsync during Win32 window drags, native Windows/gamepad coverage.
+- **Save states:** carry the random generator's state in the state file, behind a setting that is off by default. Today
+  `nn::spl`'s `GenerateRandomBytes` is OpenSSL's `RAND_bytes` (`hle/services/misc.c`), so a loaded state cannot reproduce a
+  fault that depends on a draw. The shape: make the service always draw from our own splittable generator seeded once from
+  `RAND_bytes` (so the bytes stay unpredictable across runs), expose its state (`snx_rng_get/set`), and write it as a small
+  section (`RVAR`, a u64) only when `state_random=1`. A load then continues the same sequence the saving run would have
+  drawn. `random_seed=<n>` already makes runs deterministic for a test.
+- **Save states:** a setting that keeps a run's states outside the game folder, so a test run never writes to a player's
+  `states/` and a missed cleanup cannot fill the disk. Today `state_path` (`src/nx/runtime/state.c`) builds
+  `<game folder>/states/<program>.<slot>.snxstate`, and its callers and the MCP description assume that folder. Until then
+  a run raises `state_slots` and uses a slot that holds no file (`scripts/state-run.sh`), which puts the number back.
 - **Performance:** runtime/guest profiling, Vulkan measurements, broader title coverage. The CPU cost of each draw
   on the GPU thread sets the frame rate now: [the plan](draw-cost.md).
 

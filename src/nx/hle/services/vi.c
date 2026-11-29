@@ -12,6 +12,7 @@
    buffer queue whose buffers the game preallocates: a queued buffer is shown by the renderer once the GPU has
    reached the fences it came with (on the GPU thread), and is free for the game again after that */
 #include "nx/hle/hle.h"
+#include "nx/hle/kernel/kernel_int.h"
 #include "nx/hle/services/services_int.h"
 #include "nx/hle/services/vi.h"
 #include "nx/hle/services/nvdrv.h"

@@ -58,11 +58,15 @@ void network_room_leave(void);
    + 1, which ipc.c writes */
 /* bsd.c */
 #define BSD_MAX_FD 128
+/* a saved copy holds no connection (its sockets are the host's), so the save sets this bit in flags for each descriptor
+   the guest held: a load reads those as hung up, and the guest sees POLLHUP instead of POLLNVAL for a descriptor whose
+   connection the state did not carry */
+#define BSD_FD_HELD 0x40000000
 typedef struct BsdFd {
     SnxSocket* s;
     SnxSocket* bcast; /* a datagram socket bound to the console's address also hears its subnet's broadcasts through
                          this one, bound to the broadcast address (Linux delivers them to no other); NULL otherwise */
-    int flags;        /* F_SETFL's as the guest sent them */
+    int flags;        /* F_SETFL's as the guest sent them, and BSD_FD_HELD while no socket is there */
     int exempt;       /* SocketExempt: ShutdownAllSockets leaves it alone */
 } BsdFd;
 /* one per session (and its clones): Horizon's descriptors belong to the client that registered */
@@ -72,6 +76,10 @@ typedef struct Bsd {
     BsdFd fd[BSD_MAX_FD];
     int system; /* bsd:s, which may open raw sockets and duplicate descriptors */
 } Bsd;
+/* Host state, which a save state never holds: the descriptors whose connection the state dropped. A game that polls one
+   after a load would otherwise wait for ever on a connection that the state did not carry */
+void bsd_state_sockets_lost(void);
+int bsd_fd_lost(const Bsd* b, i32 fd);
 #define BSD_MAX 32 /* bsd:u and bsd:s sessions, 3 KB each: nn::socket::Initialize opens one, and a library may another */
 typedef struct {
     /* the Eden room the console joined with ldn=room (room.c) */

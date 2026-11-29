@@ -3612,6 +3612,10 @@ static u32 mesh_entry(Ctx* c, u32 body) {
     u32 map = map_var(c);
     u32 written = spv_emit_load(e, c->t_u32, isbe_ptr(c, map, SPV_STORAGE_WORKGROUP, cu(c, 3)));
     u32 primitives = spv_emit_glsl_binary(e, c->t_u32, c->glsl, SPV_GLSL_U_MIN, written, cu(c, m->max_primitives));
+    /* the outputs' count, which a stand-in's translation keeps too: its record buffer takes the corners from it */
+    /* a stand-in has no mesh stage to ask: the corners it takes are counted in the scratch buffer (below), and a compute
+       pipeline built from a module carrying OpSetMeshOutputsEXT is refused (KosmicKrisp: "Unknown intrinsic
+       set_vertex_and_primitive_count"), so only the extension's translation emits it */
     if (!standin) SPV_VOID(e, SPV_OP_SET_MESH_OUTPUTS_EXT, cu(c, m->max_vertices), primitives);
     if (standin) {
         /* the corners this workgroup's triangles take, allocated in the record buffer (mesh_standin.h) */
@@ -3654,7 +3658,6 @@ static u32 mesh_entry(Ctx* c, u32 body) {
         spv_emit_function_end(e);
         return fn;
     }
-    SPV_VOID(e, 5295 /* OpSetMeshOutputsEXT */, cu(c, m->max_vertices), primitives);
     /* the vertices */
     if (c->vertex_words) {
         u32 v = loop_begin(c, &loop, invocation, cu(c, m->max_vertices));

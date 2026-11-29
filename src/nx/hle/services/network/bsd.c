@@ -13,6 +13,8 @@
    SocketExempt socket; those are real here. */
 #include "nx/hle/services/network/network.h"
 #include "nx/hle/hle.h"
+#include "nx/runtime/state.h" /* g_state_loads: which load a request came after */
+#include "nx/hle/kernel/kernel.h"
 #include "nx/memory/own.h"
 #include "hle/services/network/bsd.swipc.inc"
 #include <time.h>
@@ -248,6 +250,9 @@ static SnxSocket* fd_get(Bsd* b, i32 fd, BsdFd* copy) {
     return s;
 }
 /* takes the reference s carries. -SNX_EMFILE when the table is full */
+static u8 g_bsd_lost[BSD_MAX][BSD_MAX_FD]; /* the descriptors whose connection the state dropped */
+static int bsd_slot(const Bsd* b);
+
 static int fd_add(Bsd* b, SnxSocket* s, int flags, int exempt) {
     pm_lock(&b->lk);
     for (int i = 0; i < BSD_MAX_FD; i++)
@@ -255,6 +260,10 @@ static int fd_add(Bsd* b, SnxSocket* s, int flags, int exempt) {
             b->fd[i].s = s;
             b->fd[i].flags = flags;
             b->fd[i].exempt = exempt;
+            {
+                int sl = bsd_slot(b);
+                if (sl >= 0) g_bsd_lost[sl][i] = 0; /* a descriptor that was lost is new again */
+            }
             pm_unlock(&b->lk);
             return i;
         }
@@ -272,6 +281,29 @@ SnxSocket* bsd_client_socket(u64 pid, i32 fd) {
     pm_unlock(&g_host.bsd.client_lk);
     return s;
 }
+/* ---- the connections a save state dropped (host state: the state never holds it) ---- */
+static int bsd_slot(const Bsd* b) {
+    int i;
+    for (i = 0; i < BSD_MAX; i++)
+        if (&g_hle.bsd.bsds[i] == b) return i;
+    return -1;
+}
+int bsd_fd_lost(const Bsd* b, i32 fd) {
+    int i = bsd_slot(b);
+    return i >= 0 && fd >= 0 && fd < BSD_MAX_FD && g_bsd_lost[i][fd];
+}
+void bsd_state_sockets_lost(void) {
+    int i, k, n = 0;
+    memset(g_bsd_lost, 0, sizeof g_bsd_lost);
+    for (i = 0; i < BSD_MAX; i++)
+        for (k = 0; k < BSD_MAX_FD; k++) {
+            BsdFd* d = &g_hle.bsd.bsds[i].fd[k];
+            if (d->s || (d->flags & BSD_FD_HELD)) g_bsd_lost[i][k] = 1, n++;
+            d->flags &= ~BSD_FD_HELD;
+        }
+    LOG("state: %d socket(s) read as hung up after the load: a state holds no connection\n", n);
+}
+
 static void bsd_destroy(SvcObj* o) {
     Bsd* b = o->data;
     pm_lock(&g_host.bsd.client_lk);
@@ -470,7 +502,8 @@ static int nn_socket_sf_IClient_Poll(SvcObj* self, i32 nfds, i32 timeout, IpcBuf
         return reply(-SNX_ENOMEM, ret, bsd_errno);
     }
     const u8* in = GP(ia);
-    int bad = 0;
+    int bad = 0, gone = 0;
+    u8* lostf = calloc((size_t)nfds, 1);
     i32 extra = nfds;
     for (i32 i = 0; i < nfds; i++) {
         i32 fd;
@@ -481,8 +514,15 @@ static int nn_socket_sf_IClient_Poll(SvcObj* self, i32 nfds, i32 timeout, IpcBuf
         e[i].events = poll_in(ev);
         if (fd < 0) continue; /* ignored, as POSIX says */
         e[i].socket = fd_get(b, fd, NULL);
-        if (!e[i].socket) bad++;
-        if (e[i].socket && (e[i].events & SNX_POLLIN)) {
+        if (bsd_fd_lost(b, fd)) {
+            /* POLLHUP below, and no host wait: the connection went with the state. A descriptor the state held has no
+               host socket at all, and is hung up for that reason */
+            lostf[i] = 1;
+            e[i].events = 0;
+            gone++;
+        } else if (!e[i].socket)
+            bad++;
+        if (e[i].socket && !lostf[i] && (e[i].events & SNX_POLLIN)) {
             SnxSocket* c = fd_get_bcast(b, fd);
             if (c) {
                 e[extra].socket = c;
@@ -493,9 +533,24 @@ static int nn_socket_sf_IClient_Poll(SvcObj* self, i32 nfds, i32 timeout, IpcBuf
             }
         }
     }
-    int64_t r = snx_net_poll(e, (size_t)extra, bad ? 0 : timeout);
+    /* the host wait below runs no game code, so a pause asked while it lasts must count this thread as stopped: a game
+       whose dispatcher polls a socket without a deadline otherwise blocks every save state with "the game didn't stop
+       to be saved" (kthread_block, and the pause's own account of a thread blocked in a wait) */
+    /* the host wait below runs no game code, so a pause asked while it lasts must count this thread as stopped: a game
+       whose dispatcher polls a socket without a deadline otherwise blocks every save state with "the game didn't stop
+       to be saved" (kthread_block, and the pause's own account of a thread blocked in a wait) */
+    int64_t r;
+    {
+        KThread* t = kthread_cur();
+        kthread_block(t);
+        /* a descriptor the state lost reports at once, so the wait is only as long as the others need */
+        LOG_LIMIT(8, "bsd: Poll (load %u) nfds %d timeout %d bad %d gone %d lost0 %d\n", g_state_loads, nfds, timeout, bad, gone,
+                  nfds > 0 ? (int)lostf[0] : -1);
+        r = snx_net_poll(e, (size_t)extra, (bad || gone) ? 0 : timeout);
+        kthread_unblock(t);
+    }
     u8* out = oa ? GP(oa) : NULL;
-    if (r >= 0) r += bad;
+    if (r >= 0) r += bad + gone;
     for (i32 k = nfds; k < extra; k++) { /* a companion's hit is its descriptor's, counted once */
         if (r > 0 && (e[k].revents & SNX_POLLIN)) {
             if (e[owner[k - nfds]].revents) r--;
@@ -507,6 +562,7 @@ static int nn_socket_sf_IClient_Poll(SvcObj* self, i32 nfds, i32 timeout, IpcBuf
         i32 fd = (i32)snx_ld_le32(in + i * 8);
         u16 rev = r >= 0 ? poll_out(e[i].revents) : 0;
         if (r >= 0 && fd >= 0 && !e[i].socket) rev = 0x0020; /* POLLNVAL */
+        else if (r >= 0 && fd >= 0 && lostf[i]) rev = 0x0010; /* POLLHUP: the state dropped the connection */
         if (out) {
             memmove(out + i * 8, in + i * 8, 6);
             snx_st_le16(out + i * 8 + 6, rev);
@@ -515,6 +571,7 @@ static int nn_socket_sf_IClient_Poll(SvcObj* self, i32 nfds, i32 timeout, IpcBuf
     }
     free(e);
     free(owner);
+    free(lostf);
     return reply(r, ret, bsd_errno);
 }
 /* a receive on a socket with a broadcast companion: whichever has a datagram, the socket first; a blocking one
@@ -763,7 +820,7 @@ static int nn_socket_sf_IClient_Fcntl(SvcObj* self, i32 fd, i32 cmd, i32 arg, i3
     int64_t r;
     switch (cmd) {
         case BSD_F_GETFL:
-            r = d.flags |
+            r = (d.flags & ~BSD_FD_HELD) |
                 (snx_socket_nonblocking(s) && !(d.flags & (BSD_O_NONBLOCK | BSD_O_NONBLOCK_NX)) ? BSD_O_NONBLOCK_NX
                                                                                                 : 0);
             break;
@@ -834,6 +891,10 @@ static int nn_socket_sf_IClient_Close(SvcObj* self, i32 fd, i32* ret, u32* bsd_e
         c = b->fd[fd].bcast;
         memset(&b->fd[fd], 0, sizeof b->fd[fd]);
         pm_unlock(&b->lk);
+        {
+            int i = bsd_slot(b);
+            if (i >= 0) g_bsd_lost[i][fd] = 0;
+        }
     }
     if (!s) return reply(-SNX_EBADF, ret, bsd_errno);
     snx_socket_unref(c);

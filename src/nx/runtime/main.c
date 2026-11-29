@@ -4,12 +4,12 @@
    order they depend on each other, the shaders made before the game draws (prepare_wait), the game's main thread;
    then the frontend's loop at the display's rate until the run ends, saving what outlives it */
 #include "nx/runtime/main.h"
+#include "nx/gpu/vk/ledger.h"
 #include "common/cpu/recompiler/llvm/gdb_jit.h"
 #include "common/cpu/recompiler/llvm/ir.h"
 #include "common/utilities/build_info.h"
 #include "common/utilities/program_start.h"
 #include "common/utilities/cli.h"
-#include "common/utilities/endian.h"
 #include "common/utilities/ascii.h"
 #include "common/utilities/common.h"
 #include "common/utilities/ini_lines.h"
@@ -655,6 +655,8 @@ static void read_npdm(void) {
                 break;
             }
             g_hle.svcmem.core_mask = (((u64)2 << max_core) - 1) & ~(((u64)1 << min_core) - 1);
+            LOG("kernel: process core mask %#x (cores %d to %d of the host)\n",
+                g_hle.svcmem.core_mask, min_core, max_core);
             g_hle.svcmem.prio_mask = (lowest == 63 ? ~(u64)0 : ((u64)2 << lowest) - 1) & ~(((u64)1 << highest) - 1);
             break;
         }
@@ -726,8 +728,16 @@ static void report_lock_waits(void) {
         else
             snprintf(who, sizeof who, "host thread %llu %s", (unsigned long long)w[i].tid,
                      w[i].cond ? "waits on a condition with" : "waits for");
-        WARN("  %s mutex base%+lld, called from pm_lock%+lld\n", who,
-             (long long)((intptr_t)w[i].m - (intptr_t)pm_wait_base()), (long long)((intptr_t)w[i].at - (intptr_t)pm_lock));
+        {
+            const char* lockname = pm_lock_name(w[i].m);
+            if (lockname)
+                WARN("  %s the \"%s\" mutex, called from pm_lock%+lld\n", who, lockname,
+                     (long long)((intptr_t)w[i].at - (intptr_t)pm_lock));
+            else
+                WARN("  %s mutex base%+lld, called from pm_lock%+lld\n", who,
+                     (long long)((intptr_t)w[i].m - (intptr_t)pm_wait_base()),
+                     (long long)((intptr_t)w[i].at - (intptr_t)pm_lock));
+        }
     }
 }
 void resources_text(char* out, size_t size) {
@@ -748,6 +758,14 @@ void resources_text(char* out, size_t size) {
     n = strlen(out);
     if (g_renderer && g_renderer->memory_blocks && n < size)
         snprintf(out + n, size - n, ", GPU memory blocks %llu MiB", (unsigned long long)(g_renderer->memory_blocks() >> 20));
+    /* The GPU memory by owner: which owner grows is which path leaks, and a leak is a missing free on a path that runs
+       every frame, not a size to clamp */
+    n = strlen(out);
+    if (n < size) {
+        snprintf(out + n, size - n, ", GPU memory by owner:");
+        n = strlen(out);
+        if (n < size) vk_ledger_text(out + n, size - n);
+    }
 }
 /* log level 2: the three host threads with the most CPU time since the last line, by their names. iOS reported a CPU
    exception (90 s of CPU in 93 s) that named no thread */
@@ -1418,7 +1436,13 @@ int snx_main(int argc, char** argv) {
     mark_start();
     /* before the JIT's first load (jit_init, arm.c's blocks, the GPU's macros), and only when asked: GDB stops the
        game to read each one */
-    if (g_opt_gdb && g_settings.gdb_jit_symbols) {
+    if (g_settings.gdb_jit_symbols) { /* the folder needs no stub: a debugger can add the files by hand */
+        {
+            char dir[sizeof g_exedir + 8], mk[sizeof dir + 16];
+            snprintf(dir, sizeof dir, "%sjit", g_exedir);
+            snprintf(mk, sizeof mk, "mkdir -p '%s'", dir);
+            if (system(mk) == 0) snx_gdb_jit_set_dump_dir(dir);
+        }
         snx_gdb_jit_enable();
         LOG("gdb: the code the JIT compiles is named to GDB (gdb_jit=1): it stops the game for each compile while "
             "attached\n");
@@ -1457,6 +1481,7 @@ int snx_main(int argc, char** argv) {
     load_hints();
     {
         int loaded = loader_load();
+
         if (loaded == -2)
             fatal_code(SNX_EXIT_REMAKE,
                        "The game's recompiled code was made from another copy of the game: recompile it, or remove "

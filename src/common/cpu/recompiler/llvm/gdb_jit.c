@@ -32,9 +32,12 @@ unsigned char* snx_gdb_jit_copy(const void* owner, const void* object, size_t si
     return NULL;
 }
 void snx_gdb_jit_add(unsigned char* copy) { (void)copy; }
+void snx_gdb_jit_set_dump_dir(const char* dir) { (void)dir; }
 void snx_gdb_jit_remove(const void* owner) { (void)owner; }
 #else
 #include <pthread.h>
+#include <stdio.h>
+#include <string.h>
 
 /* Weak, so a program that also links a strong definition (a static LLVM's GDB listener, ExecutionEngine's) builds, the
    descriptor then being that one. A shared libLLVM defines both too, and its references to the descriptor bind to the
@@ -65,6 +68,17 @@ static struct {
 
 void snx_gdb_jit_enable(void) { __atomic_store_n(&g_gdb_jit.on, 1, __ATOMIC_RELAXED); }
 
+/* the folder the objects are written to, and how many have been (a debugger without GDB's JIT interface reads them) */
+static char g_dump_dir[512];
+static unsigned g_dump_n;
+void snx_gdb_jit_set_dump_dir(const char* dir) {
+    if (!dir || !*dir) {
+        g_dump_dir[0] = 0;
+        return;
+    }
+    snprintf(g_dump_dir, sizeof g_dump_dir, "%s", dir);
+}
+
 /* under the lock */
 static void notify(struct jit_code_entry* entry, uint32_t action) {
     __jit_debug_descriptor.relevant_entry = entry;
@@ -94,6 +108,16 @@ void snx_gdb_jit_add(unsigned char* copy) {
     e->entry.next_entry = __jit_debug_descriptor.first_entry;
     if (e->entry.next_entry) e->entry.next_entry->prev_entry = &e->entry;
     __jit_debug_descriptor.first_entry = &e->entry;
+    if (g_dump_dir[0]) {
+        char path[600];
+        FILE* f;
+        snprintf(path, sizeof path, "%s/jit-%u.elf", g_dump_dir, g_dump_n++);
+        if ((f = fopen(path, "wb"))) {
+            if (fwrite(copy, 1, e->entry.symfile_size, f) == e->entry.symfile_size)
+                fprintf(stderr, "gdb_jit: wrote %s (%llu bytes)\n", path, (unsigned long long)e->entry.symfile_size);
+            fclose(f);
+        }
+    }
     notify(&e->entry, JIT_REGISTER_FN);
     pthread_mutex_unlock(&g_gdb_jit.lock);
 }

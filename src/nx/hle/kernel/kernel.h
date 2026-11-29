@@ -177,6 +177,7 @@ void core_poll(KThread* t);
    timeout_ms. kernel_release lets them go on. The frontend's thread calls both */
 int kernel_hold(int timeout_ms);
 void kernel_release(void);
+int kernel_running_count(void); /* those that were running game code when the pause stopped them */
 /* a guest thread's hold point: off its core while the game is paused, park saying how it would go on (KThread.park).
    1 when it stopped, and the caller takes its core again */
 int kthread_hold_point(KThread* t, int park);
@@ -198,6 +199,9 @@ void kthread_commit(void);
 /* around a guest thread's wait for the host off its core (a JIT compile): stopped as far as a game pause goes, and its
    end a hold point */
 void kthread_block(KThread* t);
+/* a save state's load is retiring the guest's threads: a service blocked on the host must return, so its thread
+   reaches kthread_retire_check and ends */
+int kthread_retiring(void);
 void kthread_unblock(KThread* t);
 void kernel_run_main(u64 entry, const u64* args, u64 stack_size, int prio, int core);
 /* SVC #imm of a 64-bit thread (RtAPI.svc) and of a 32-bit one: g_svc64[imm] and svc.c's g_svc32[imm], each SVC's

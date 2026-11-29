@@ -310,6 +310,15 @@ void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineSt
         return;
     }
     vk_render_end(); /* no barriers on images inside a rendering pass */
+    /* A target of hundreds of MiB that changes layout often costs the GPU a flush of the whole surface each time. Name the
+       big ones and how often they change, which is what a stall can hide behind */
+    if ((u64)s->sw * s->sh * 8u >= (64ull << 20)) {
+        static unsigned long told, count;
+        count++;
+        if (count % 1000u == 0u && told++ < 20)
+            LOG("vulkan: a %ux%u surface changes layout to %u (about %llu MiB, %lu such changes so far)\n", s->sw, s->sh,
+                (unsigned)layout, (unsigned long long)(((u64)s->sw * s->sh * 8u) >> 20), count);
+    }
     surf_barrier(cb, s, s->stage ? s->stage : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, s->access,
                s->layout, stage, access, layout);
     s->layout = layout;
@@ -346,6 +355,17 @@ static Surf* surf_create_(u64 gva, u32 w, u32 h, VkFmt f, u32 fkey, u32 bl, u32 
     s->gva = gva;
     s->w = w;
     s->h = h;
+    /* A console's targets stay at or under 8K, and the resolution scale multiplies that honestly. A bigger one is a
+       field read at the wrong place (a mip or a layer multiplied into the extent), the class of defect that once made a
+       target span 63 MB and replace other frames. */
+    {
+        double scale = g_settings.resolution_scale > 0 ? (double)g_settings.resolution_scale : 1.0;
+        u32 limit = (u32)(8192.0 * scale);
+        if (w > limit || h > limit)
+            LOG_LIMIT(8, "vk: a surface of %ux%u (render target %d, layers %u, format %#x, block %ux%u, pitch %u) is past "
+                         "%u, which is 8K at the resolution scale %g\n",
+                      w, h, is_rt, layers, fkey, bl, bh, pitch, limit, scale);
+    }
     s->sw = is_rt ? vk_sc(w) : w;
     s->sh = is_rt ? vk_sc(h) : h;
     s->layers = layers;

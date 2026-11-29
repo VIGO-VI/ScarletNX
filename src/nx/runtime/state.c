@@ -22,6 +22,8 @@
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/video/host1x.h"
 #include "nx/hle/hle.h"
+#include "nx/hle/kernel/kernel_int.h"
+#include "nx/hle/rng.h"
 #include "nx/hle/hle_walk.h"
 #include "nx/hle/services/audren_dsp.h"
 #include "nx/hle/services/services.h"
@@ -31,12 +33,15 @@
 #include "nx/runtime/main.h"
 #include "nx/runtime/pause.h"
 #include "nx/runtime/platform/log.h"
+#include "nx/gpu/nvn/nvn_replay.h" /* nvn_replay_finish_all: the drain before a save */
 #include "nx/runtime/platform/overlay.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/runtime/platform/ui.h"
 #include "nx/runtime/platform/unattended.h"
 #include "nx/runtime/options.h"
 #include "nx/runtime/state_fns.h"
+
+unsigned g_state_loads; /* the loads this process has done, for the logs' epochs */
 #include "nx/runtime/state_io.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -404,6 +409,11 @@ static int load_memory(StateReader* r, ShmPlan* plan, char* why, size_t whysize)
         if (!slot || slot > KSHMEM_MAX) goto bad;
         s = &g_hle.svcmem.shmems[slot - 1];
         shm_size[slot - 1] = span_size[i];
+        if (!mem_pool_active()) {
+            /* copying: a shared memory's pages are written at its guest address like any other span */
+            new_off[i] = span_off[i];
+            continue;
+        }
         if (s->o.type == KO_SHMEM && s->pool && ((s->size + PAGE - 1) & ~(u64)(PAGE - 1)) == span_size[i]) {
             plan->host[slot - 1] = s->host;
             plan->off[slot - 1] = s->pool - 1;
@@ -424,7 +434,7 @@ static int load_memory(StateReader* r, ShmPlan* plan, char* why, size_t whysize)
     for (i = 0; i < nspan; i++) {
         u64 at;
         int host = span_rec[2 * i] != 0;
-        if (!host && (new_off[i] = mem_restore_alloc(span_size[i])) == ~0ull) goto fatal;
+        if (!host && (new_off[i] = mem_restore_alloc(span_size[i], span_off[i])) == ~0ull) goto fatal;
         for (at = 0; at < span_size[i]; at += GROUP * PAGE) {
             u32 n = (u32)((span_size[i] - at < GROUP * PAGE ? span_size[i] - at : GROUP * PAGE) / PAGE), k;
             u64 bits;
@@ -651,20 +661,22 @@ static int heap_put(StateIo* io, u32 kind, u32 slot, const void* p, u64 n) {
 /* what the state can't hold: a game with these going is refused a save, as nothing could make them again */
 static int savable(char* why, size_t whysize) {
     u32 i, k;
+    /* A socket is the one thing a state cannot hold, and a game keeps one open for most of a session. The state saves
+       without it: nil_host records every descriptor and secure connection closed, so the game's own code meets a closed
+       connection after the load and opens another. The refusal stays for local play with others, which a clone shares */
+    int dropped = 0;
     for (i = 0; i < BSD_MAX; i++)
         for (k = 0; k < BSD_MAX_FD; k++)
-            if (g_hle.bsd.bsds[i].fd[k].s) {
-                snprintf(why, whysize, "the game has a network connection open");
-                return -1;
-            }
+            if (g_hle.bsd.bsds[i].fd[k].s) dropped++;
+    for (i = 0; i < SSL_CONN_MAX; i++)
+        if (g_hle.ssl.conns[i].obj) dropped++;
+    if (dropped)
+        LOG("state: the game has %d connection(s) open: the state saves without them, and the game opens another after "
+             "the load\n",
+             dropped);
     for (i = 0; i < LDN_MAX; i++)
         if (g_hle.ldn.ldn[i].lan) {
             snprintf(why, whysize, "the game is playing locally with others");
-            return -1;
-        }
-    for (i = 0; i < SSL_CONN_MAX; i++)
-        if (g_hle.ssl.conns[i].obj) {
-            snprintf(why, whysize, "the game has a secure connection open");
             return -1;
         }
     for (i = 0; i < RO_STATES; i++)
@@ -674,7 +686,10 @@ static int savable(char* why, size_t whysize) {
                 return -1;
             }
     if (native_video_busy()) {
-        snprintf(why, whysize, "the game is playing a movie, whose decoder states don't hold");
+        /* Which part of the video the state cannot hold, and for which codec: a picture not yet written, or the packets kept
+           for a decoder that took over. A reader of the log can then see whether the game is decoding at that moment */
+        native_video_busy_why(why, whysize);
+        if (!why[0]) snprintf(why, whysize, "the game is playing a movie, whose decoder states don't hold");
         return -1;
     }
     return 0;
@@ -746,6 +761,13 @@ static void nil_host(Hle* c) {
         NIL(x->lk);
     }
     for (i = 0; i < BSD_MAX; i++) NIL(c->bsd.bsds[i].lk);
+    /* the saved copy holds no connection: savable says how many it dropped, and the game opens another after the load */
+    for (i = 0; i < BSD_MAX; i++)
+        for (u32 k = 0; k < BSD_MAX_FD; k++) {
+            if (c->bsd.bsds[i].fd[k].s) c->bsd.bsds[i].fd[k].flags |= BSD_FD_HELD;
+            c->bsd.bsds[i].fd[k].s = 0;
+        }
+    for (i = 0; i < SSL_CONN_MAX; i++) NIL(c->ssl.conns[i].obj);
     for (i = 0; i < LDN_MAX; i++) NIL(c->ldn.ldn[i].lk);
 }
 /* HLE (g_hle, its pointers numbers) and HEAP (what its members own) into the buffers, the names its numbers stand for
@@ -1119,12 +1141,31 @@ static void install_hle(Hle* ld, const ShmPlan* plan) {
         memset(fs.openf, 0, sizeof fs.openf);
         ld->fs = fs;
     }
-    for (i = 0; i < KSHMEM_MAX; i++)
-        if (ld->svcmem.shmems[i].o.type == KO_SHMEM) {
-            ld->svcmem.shmems[i].host = plan->host[i];
-            ld->svcmem.shmems[i].pool = plan->off[i] + 1;
-        }
-    memcpy(&g_hle, ld, sizeof g_hle);
+    /* A shared memory's host view can outlive a load: when the state carried no span for it, the plan holds none, and
+       replacing a live view with NULL leaves every reader of it (HID's controllers among them) dereferencing nothing.
+       Keep the live one then */
+    {
+        static u8* live_view[KSHMEM_MAX];
+        for (i = 0; i < KSHMEM_MAX; i++) live_view[i] = g_hle.svcmem.shmems[i].host;
+        for (i = 0; i < KSHMEM_MAX; i++)
+            if (ld->svcmem.shmems[i].o.type == KO_SHMEM) {
+                ld->svcmem.shmems[i].host = plan->host[i] ? plan->host[i] : live_view[i];
+                ld->svcmem.shmems[i].pool = plan->off[i] + 1;
+            }
+    }
+    /* A state holds no connection, so its copy of the descriptor table has none. The host's sockets outlive a load in
+       the same process, and this game's dispatcher dies when its descriptors go dead, so keep the live ones for every
+       descriptor the process still has open: a connection the state did not have stays closed, as before */
+    {
+        static void* live[BSD_MAX][BSD_MAX_FD];
+        u32 j, k;
+        for (i = 0; i < BSD_MAX; i++)
+            for (k = 0; k < BSD_MAX_FD; k++) live[i][k] = g_hle.bsd.bsds[i].fd[k].s;
+        memcpy(&g_hle, ld, sizeof g_hle);
+        for (i = 0; i < BSD_MAX; i++)
+            for (k = 0; k < BSD_MAX_FD; k++)
+                if (live[i][k]) g_hle.bsd.bsds[i].fd[k].s = live[i][k];
+    }
 }
 
 /* ============================================================ save and load */
@@ -1178,10 +1219,16 @@ static void video_install(VideoStaged* v) {
     for (i = 0; i < NV_FDS; i++) g_hle.nvdrv.nvf[i].h1x = v->ch[i];
     memset(v, 0, sizeof *v);
 }
+static char g_save_pending_path[512];
+static int g_save_pending;
+static int g_save_pending_frames;
+static u64 g_save_at; /* the request's time, for a program that presents nothing */
+
 int state_save(const char* path, char* why, size_t whysize) {
     SnxStateHeader h;
     StateWriter* w;
-    Buf hle = {0}, heap = {0}, gpu = {0}, surf = {0}, video = {0}, temp = {0}, nvn = {0};
+    Buf hle = {0}, heap = {0}, gpu = {0}, surf = {0}, video = {0}, temp = {0}, nvn = {0}, rng = {0};
+    StateIo rio = buf_io(&rng);
     StateIo gio = buf_io(&gpu), sio = buf_io(&surf), vio = buf_io(&video), tio = buf_io(&temp), nio = buf_io(&nvn);
     Names names = {0};
     char folder[sizeof g_exedir + 16];
@@ -1189,10 +1236,33 @@ int state_save(const char* path, char* why, size_t whysize) {
     u8* thumb = NULL;
     int r = -1, has_nvn = nvn_loader_active();
     why[0] = 0;
+    /* The GPU thread still runs, so every piece of its work that needs nothing of the game finishes here, before the
+       pause stops it. What waits after this waits on the game, and that is the only kind a state would have to hold */
+    if (has_nvn) nvn_replay_finish_all();
     if (game_pause()) {
         snprintf(why, whysize, "the game didn't stop to be saved");
         return -1;
     }
+    /* A state taken while the game was changing a structure holds that structure torn, and the game asserts on it
+       after the load (an allocator's free list, a command buffer half written). Only an instant where every thread was
+       already waiting is one it resumes from: -2 asks for another instant */
+    {
+        static int tries;
+        int running = kernel_running_count();
+        if (running && ++tries < 6) {
+            game_resume();
+            snprintf(why, whysize, "%d thread(s) were running game code", running);
+            return -2;
+        }
+        /* a scene that never quiets (a game that always runs one thread) still saves, as it always did, with the warning:
+           the quiet instant is a preference, not a condition */
+        if (running)
+            WARN("state: saving although %d thread(s) were running game code; the quiet instant never came in 40 tries\n",
+                 running);
+        tries = 0;
+    }
+    /* a movie in flight holds a picture and packets that the file cannot take: drop them, and the game takes the next one */
+    native_video_drop_pending();
     if (savable(why, whysize) || (has_nvn && nvn_state_save(&nio, why, whysize))) goto resume;
     /* the frame the player sees, the game held: what the menu and the launcher show of the state */
     thumb = (u8*)malloc((size_t)SNX_UI_IMAGE_W * SNX_UI_IMAGE_H * 4);
@@ -1208,6 +1278,8 @@ int state_save(const char* path, char* why, size_t whysize) {
     header_make(&h);
     h.thumb_w = SNX_UI_IMAGE_W;
     h.thumb_h = SNX_UI_IMAGE_H;
+    /* the random generator's state, which a load continues from: a test instrument, off by default */
+    if (g_settings.state_carries_the_random_state) io_put64(&rio, snx_rng_state());
     if (save_hle(&hle, &heap, &names) || gpu_state_save(&gio) || video_save(&vio) || fs_state_temp_save(&tio) ||
         (g_renderer->save_targets && g_renderer->save_targets(&sio))) {
         snprintf(why, whysize, "the game's state couldn't be gathered (the log says what)");
@@ -1221,6 +1293,7 @@ int state_save(const char* path, char* why, size_t whysize) {
     if (section_write(w, "HLE", state_schema(), &hle) || names_write(w, &names) || section_write(w, "HEAP", 1, &heap) ||
         section_write(w, "GPU", 1, &gpu) || section_write(w, "VIDEO", 1, &video) ||
         (has_nvn && section_write(w, "NVN", nvn_schema(), &nvn)) || (surf.n && section_write(w, "SURF", 1, &surf)) ||
+        (g_settings.state_carries_the_random_state && section_write(w, "RVAR", 1, &rng)) ||
         section_write(w, "TEMP", 1, &temp) || (t_memory = plat_ns(), save_memory(w, why, whysize))) {
         sw_abort(w);
         if (!why[0]) snprintf(why, whysize, "the file couldn't be written");
@@ -1239,6 +1312,7 @@ resume:
     free(surf.p);
     free(video.p);
     free(temp.p);
+    free(rng.p);
     free(nvn.p);
     if (r)
         WARN("state: %s wasn't saved: %s\n", path, why);
@@ -1254,7 +1328,7 @@ resume:
 int state_load(const char* path, char* why, size_t whysize) {
     SnxStateHeader h;
     StateReader* r;
-    Buf hle = {0}, heap = {0}, gpu = {0}, fs_paths = {0}, surf = {0}, video = {0}, temp = {0}, nvn = {0};
+    Buf hle = {0}, heap = {0}, gpu = {0}, fs_paths = {0}, surf = {0}, video = {0}, temp = {0}, nvn = {0}, rng = {0};
     StateIo gio = buf_io(&gpu), sio = buf_io(&surf), vio = buf_io(&video), tio = buf_io(&temp), nio = buf_io(&nvn), fio;
     Names names = {0};
     ShmPlan plan;
@@ -1274,13 +1348,8 @@ int state_load(const char* path, char* why, size_t whysize) {
        its frames' checksums checked, the state's g_hle made whole and checked, its GPU and video state read, the files
        it had open found and opened, and its guest memory read through once */
     if (state_check(&h, why, whysize)) goto refuse;
-    /* load_memory puts the state's pages in the alias pool, and its blocks map them from there */
-    if (!mem_pool_active()) {
-        snprintf(why, whysize,
-                 "guest memory has no alias pool here (alias_pool=0, or a host without one), and states load only "
-                 "into one yet");
-        goto refuse;
-    }
+    /* load_memory copies the state's pages into guest memory when no alias pool exists (a host with larger pages, or
+       alias_pool=0): the spans keep their guest addresses, and the blocks keep theirs */
     if (section_read(r, "HLE", &schema, &hle) || hle.n != sizeof(Hle) || schema != state_schema()) {
         snprintf(why, whysize, "it holds the game's state in another layout, or is damaged");
         goto refuse;
@@ -1296,6 +1365,10 @@ int state_load(const char* path, char* why, size_t whysize) {
         free(surf.p);
         memset(&surf, 0, sizeof surf);
     }
+    /* the random generator's state, when the state carries it and this build wants it: the sequence continues */
+    if (g_settings.state_carries_the_random_state && !section_read(r, "RVAR", NULL, &rng) && rng.n >= 8)
+        snx_rng_state_set(snx_ld_le64(rng.p));
+    free(rng.p);
     /* the game's temporary storage, which a state from before states held it doesn't have */
     has_temp = !sr_begin(r, "TEMP", NULL);
     if (has_temp && section_read(r, "TEMP", NULL, &temp)) {
@@ -1354,22 +1427,25 @@ int state_load(const char* path, char* why, size_t whysize) {
     drop_host();
     if (load_memory(r, &plan, why, whysize)) fatal("The save state's guest memory couldn't be loaded: %s", why);
     install_hle((Hle*)hle.p, &plan);
-    kernel_waiters_rebuild(); /* from the threads' waits: the state holds those, not the mask */
-    for (i = 0; i < KSHMEM_MAX; i++) /* the running game's shared memories the state has no use for */
-        if (cur_host[i] && cur_host[i] != plan.host[i]) mem_pool_host_free(cur_host[i], cur_off[i], cur_size[i]);
-    fs_state_install(fss);
-    audio_state_rebuild();
-    am_state_loaded();
-    video_install(&vs);
-    /* the renderer forgets the old memory, and the state's channels and queue take the old ones' place */
-    if (g_renderer->reset) g_renderer->reset();
-    if (surf.n && g_renderer->load_targets && g_renderer->load_targets(&sio))
-        WARN("state: the save state's depth targets couldn't be read: they start empty\n");
-    gpu_mem_written_all();
-    if (g_renderer->mem_may_have_changed) g_renderer->mem_may_have_changed();
-    gpu_state_install(gs);
-    if (ns) nvn_state_install(ns); /* its queues' renderer side and work went with the reset and the GPU's queue */
+    /* the state's waits carry deadlines in its own guest time: without this every restored timeout waits for the
+       state's absolute time again, which is minutes for a state taken late in a run */
     clock_set(h.guest_ns);
+    /* the state's NVN side, which the game's restored memory names: the queues, the spill pieces and the empty
+       recording are the saving process's, and a load that keeps this process's instead walks memory it never wrote */
+    if (ns) {
+        nvn_state_install(ns);
+        ns = NULL;
+    }
+    native_video_state_loaded(); /* after install_hle: it reads the codecs the state restored, not the ones it replaces */
+    kernel_waiters_rebuild(); /* from the threads' waits: the state holds those, not the mask */
+    {
+        /* a cancel latched for a thread's next wait belongs to a call the state did not carry: it would end that
+           thread's first wait after the load with Cancelled, which the SDK treats as fatal */
+        u32 cleared = kernel_clear_cancels();
+        if (cleared) LOG("state: %u latched cancel(s) dropped after the load: a state holds no call in flight\n", cleared);
+    }
+    bsd_state_sockets_lost(); /* a state holds no connection: what it kept reads as hung up */
+    g_state_loads++;
     for (i = 0; i < KTHREAD_MAX; i++) {
         KThread* t = &g_hle.thread.threads[i];
         if (t->o.type == KO_THREAD && t->state == 1) kthread_resume(t);
@@ -1384,8 +1460,9 @@ int state_load(const char* path, char* why, size_t whysize) {
     free(video.p);
     free(temp.p);
     free(nvn.p);
-    LOG("state: loaded %s (guest time %.3f s) at frame %d in %.0f ms (checked %.0f)\n", path, (double)h.guest_ns / 1e9,
-        __atomic_load_n(&g_frames, __ATOMIC_RELAXED), (double)(plat_ns() - t0) / 1e6, (double)(t_checked - t0) / 1e6);
+    LOG("state: loaded (load %u) %s (guest time %.3f s) at frame %d in %.0f ms (checked %.0f)\n", g_state_loads, path,
+        (double)h.guest_ns / 1e9, __atomic_load_n(&g_frames, __ATOMIC_RELAXED), (double)(plat_ns() - t0) / 1e6,
+        (double)(t_checked - t0) / 1e6);
     return 0;
 refuse:
     sr_close(r);
@@ -1472,15 +1549,54 @@ static void state_unattended(void) {
     static int saves, loads, checks;
     char slot[512], path[sizeof g_exedir + sizeof g_exename + 512], why[256];
     u64 at, ms = unattended_ms();
+    {
+        static int traced;
+        u64 lat = 0;
+        char lslot[64];
+        int has = row_get(g_settings.state_loads, loads, &lat, lslot, sizeof lslot);
+        if (traced < 12) {
+            traced++;
+            LOG("state: unattended poll ms=%llu row=%d at=%llu slot='%s' loads='%s'\n",
+                (unsigned long long)ms, has, (unsigned long long)lat, has ? lslot : "",
+                g_settings.state_loads);
+        }
+    }
     if (row_get(g_settings.state_saves, saves, &at, slot, sizeof slot) && ms >= at) {
         saves++;
         row_path(path, sizeof path, slot);
-        state_save(path, why, sizeof why);
+        /* The request is served once the frame under way completes, never in the middle of one: a state that holds a
+           frame half done holds threads and services mid-call, and no load can resume that */
+        if (!g_save_pending) {
+            snprintf(g_save_pending_path, sizeof g_save_pending_path, "%s", path);
+            g_save_pending = 1;
+            g_save_pending_frames = __atomic_load_n(&g_frames, __ATOMIC_RELAXED);
+            g_save_at = ms;
+            LOG("state: save '%s' waits for the frame after %d\n", path, g_save_pending_frames);
+        }
+    }
+    /* the frame after the request, or half a second without one: a program that presents nothing still saves */
+    if (g_save_pending && (__atomic_load_n(&g_frames, __ATOMIC_RELAXED) != g_save_pending_frames || ms >= g_save_at + 500)) {
+        int rr;
+        static int tries;
+        g_save_pending = 0;
+        rr = state_save(g_save_pending_path, why, sizeof why);
+        LOG("state: unattended save '%s' at %llu ms rc=%d why='%s'\n", g_save_pending_path, (unsigned long long)ms, rr,
+            why);
+        if (rr == -2 && ++tries < 400) { /* not a quiet instant: ask again shortly */
+            g_save_pending = 1;
+            g_save_pending_frames = __atomic_load_n(&g_frames, __ATOMIC_RELAXED);
+            g_save_at = ms;
+        } else if (rr == -2)
+            WARN("state: no instant without a thread running game code in %d tries: the scene never quiets\n", tries);
     }
     if (row_get(g_settings.state_loads, loads, &at, slot, sizeof slot) && ms >= at) {
         loads++;
         row_path(path, sizeof path, slot);
-        state_load(path, why, sizeof why);
+        LOG("state: unattended load '%s' at %llu ms\n", path, (unsigned long long)ms);
+        {
+            int rr = state_load(path, why, sizeof why);
+            LOG("state: unattended load rc=%d why='%s'\n", rr, why);
+        }
     }
     { /* state_check: at, at, ... */
         const char* p = g_settings.state_checks;

@@ -2294,7 +2294,9 @@ int vk_init(void) {
     if (!vk_api_setting(g_settings.vulkan_api, &cap, why, sizeof why)) fatal("settings: %s", why);
     if (cap) g_vk.api_cap = cap;
     pm_init(&g_vklock);
+    pm_lock_announce(&g_vklock, "renderer");
     pm_init(&g_vk.sc_lock);
+    pm_lock_announce(&g_vk.sc_lock, "swapchain");
     if (g_opt_headless) {
         /* Load libvulkan/vulkan-1 directly, or the driver the program's folders carry (an Apple app's MoltenVK): no SDL
            video driver or headless-surface extension is needed. */

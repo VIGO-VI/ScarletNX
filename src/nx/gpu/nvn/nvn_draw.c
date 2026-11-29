@@ -776,10 +776,14 @@ static void draw_mesh(NvnDraw* d, u64 payload, u32 size) {
     NvnPDrawMesh r = {0}; /* past the record's bytes */
     memcpy(&r, GP(payload), size < sizeof r ? size : sizeof r);
     DrawCall dc = {0};
-    if (r.ind)
+    if (r.ind) {
+        __atomic_add_fetch(&g_mesh_ind, 1, __ATOMIC_RELAXED);
         indirect(&dc, r.ind, r.mdi_count, r.mdi_max, r.mdi_stride, r.form & NVN_MESH_3D ? 12 : 8);
-    else {
-        if (r.count <= 0 || r.first < 0) return;
+    } else {
+        if (r.count <= 0 || r.first < 0) {
+            __atomic_add_fetch(&g_mesh_bad, 1, __ATOMIC_RELAXED);
+            return;
+        }
         dc.first = (u32)r.first;
         dc.count = (u32)r.count;
         dc.instances = 1;
@@ -787,7 +791,10 @@ static void draw_mesh(NvnDraw* d, u64 payload, u32 size) {
     dc.mesh = 1;
     dc.params = 0;
     dc.topology = 4; /* the triangles of a mesh program (ShMesh.primitive_vertices) */
-    if (d->render_off) return;
+    if (d->render_off) { /* the only silent exit of a mesh draw: name how many take it */
+        __atomic_add_fetch(&g_mesh_off, 1, __ATOMIC_RELAXED);
+        return;
+    }
     draw_fixed_state(d, &dc);
     sync(d, 0, 0);
     if (g_renderer->draw) g_renderer->draw(&d->ds, &dc, &d->own);
@@ -1525,7 +1532,14 @@ int nvn_draw_record(NvnDraw* d, u32 op, u64 payload, u32 size) {
         case OP_DISPATCH: dispatch(d, payload); return 1;
         case OP_DRAW: draw_arrays(d, payload, size); return 1;
         case OP_DRAW_IDX: draw_elements(d, payload, size); return 1;
-        case OP_DRAW_MESH: draw_mesh(d, payload, size); return 1;
+        case OP_DRAW_MESH: {
+            static unsigned long traced;
+            if (traced++ < 6)
+                fprintf(stderr, "nvn: OP_DRAW_MESH case, payload %#llx size %u render_off %d\n",
+                        (unsigned long long)payload, size, d->render_off);
+            draw_mesh(d, payload, size);
+            return 1;
+        }
     }
     return 0;
 }

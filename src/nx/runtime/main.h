@@ -52,6 +52,18 @@ extern volatile int g_quit; /* set to leave the main loop, which saves and exits
 /* the program ends as a quit does, for the one ExecuteProgram asked for (am.c), which its hand-over names, to start */
 void snx_program_end(void);
 extern int g_frames;        /* the frames shown so far, atomic: the presenting thread counts them */
+void snx_frame_sample(void);                 /* one present, into its one-second window */
+void snx_frame_windows(int* secs, int* at20, int* best); /* the windows that had a frame, those at 20 fps or more, the best */
+extern int g_mesh_draws;
+extern int g_mesh_off;
+extern int g_mesh_bad;
+extern int g_mesh_drawn;
+extern int g_mesh_ind;
+extern int g_mesh_seen;                    /* the mesh task draws the game issued, atomic */
+extern u64 g_vk_mesh_draws, g_vk_mesh_drawn; /* the renderer's count (gpu/vk/render.c): mesh draws that arrived, and
+                                                those it drew on hardware, the stand-in and the skipped ones apart */
+void snx_mesh_note(u64 hash, u32 verts, u32 prims);
+void snx_mesh_report(FILE* f);
 /* an Ounce game, as its NPDM tells (loader/ounce.h): the one flag of the platform. main.c's npdm_layout sets it once
    at start, before anything runs, with what follows from it (its comment lists them) */
 extern int g_ounce;

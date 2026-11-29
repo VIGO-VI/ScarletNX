@@ -37,6 +37,7 @@ void nvn_replay_finish(u32 queue);
    queue stopped at a wait that only the game ends (an event it signals, a sync it has not fenced yet) is not waited
    for, nor is the work behind that wait. The console's GPU stands at such a wait too */
 void nvn_replay_finish_all(void);
+void nvn_replay_requeue(void);
 /* A window texture to show: its storage's GPU address (0: black), size, the vi pixel format and layout of its bytes
    (block height log2 for a block-linear one, row pitch for a pitch-linear one), the crop (left, top, right, bottom;
    all 0 for the whole texture), its flips as vi takes them (FlipV 2), for the renderer's display times and holds
@@ -85,6 +86,7 @@ typedef struct {
     u32 handle, depth, waiting, present_order;
     u64 serial;
     u8* snapshot; /* retained command bytes for a submission that can yield before its fences */
+    u32 snapshot_len; /* its bytes: a state carries them, so a pending submission can resume */
     NvnReplayWait wait;
     struct {
         u64 pc, piece;

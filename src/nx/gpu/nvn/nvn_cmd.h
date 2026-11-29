@@ -97,3 +97,10 @@ void nvn_cmd_describe(u64 p, char* out, size_t n);
 int nvn_cmd_unfinished(u64 p);
 
 #endif
+
+extern int g_mesh_draws;
+extern int g_mesh_off;
+extern int g_mesh_bad;
+extern int g_mesh_drawn;
+extern int g_mesh_ind;
+extern int g_mesh_seen; /* the mesh task draws the game issued, atomic */

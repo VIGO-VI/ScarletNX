@@ -567,7 +567,11 @@ static int nn_socket_sf_IClient_Poll(SvcObj* self, i32 nfds, i32 timeout, IpcBuf
             }
         }
     }
+    /* the guest thread is blocked for the length of the wait, which a pause and a save both account for */
+    KThread* t = kthread_cur();
+    kthread_block(t);
     int64_t r = snx_net_poll(e, (size_t)extra, bad ? 0 : timeout);
+    kthread_unblock(t);
     u8* out = oa ? GP(oa) : NULL;
     if (r >= 0) r += bad;
     for (i32 k = nfds; k < extra; k++) { /* a companion's hit is its descriptor's, counted once */

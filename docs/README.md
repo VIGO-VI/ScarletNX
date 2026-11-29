@@ -112,6 +112,7 @@ keeps audits and measurements as they were taken.
     fragment program's translation holds as constants, how many translations a program takes, what a draw pays
 - Video (`layers/media/`)
   - [VIC composition on the GPU](layers/media/vic.md)
+  - [Video decode and its hardware paths](layers/media/nvdec.md)
 
 ## Host systems
 

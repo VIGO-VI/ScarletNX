@@ -11,7 +11,7 @@ src/nx/gpu/gvk/gvk_api.c 1
 src/nx/gpu/vk/bc7_cache.c 0
 src/nx/gpu/vk/buffer.c 1
 src/nx/gpu/vk/cb_dynamic.c 1
-src/nx/gpu/vk/cmd.c 0
+src/nx/gpu/vk/cmd.c 6
 src/nx/gpu/vk/device.c 3
 src/nx/gpu/vk/fsr2/fsr2_compat.h 1
 src/nx/gpu/vk/memory.c 4

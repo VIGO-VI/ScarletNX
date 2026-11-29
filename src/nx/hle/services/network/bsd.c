@@ -273,6 +273,33 @@ static SnxSocket* fd_get(Bsd* b, i32 fd, BsdFd* copy) {
     pm_unlock(&b->lk);
     return s;
 }
+static u8 g_bsd_lost[BSD_MAX][BSD_MAX_FD]; /* the descriptors whose connection the state dropped */
+static int bsd_slot_of(const Bsd* b) {
+    int i;
+    for (i = 0; i < BSD_MAX; i++)
+        if (&g_hle.bsd.bsds[i] == b) return i;
+    return -1;
+}
+/* the answer poll gives a descriptor it cannot poll: hung up when the state dropped it, invalid when the game never
+   opened it. POSIX poll(2): POLLHUP is a peer that went away, POLLNVAL is an fd that is not open */
+u16 bsd_poll_missing(const Bsd* b, i32 fd) {
+    return bsd_fd_lost(b, fd) ? 0x0010 /* POLLHUP */ : 0x0020; /* POLLNVAL */
+}
+int bsd_fd_lost(const Bsd* b, i32 fd) {
+    int i = bsd_slot_of(b);
+    return i >= 0 && fd >= 0 && fd < BSD_MAX_FD && g_bsd_lost[i][fd];
+}
+void bsd_state_sockets_lost(void) {
+    int i, k, n = 0;
+    memset(g_bsd_lost, 0, sizeof g_bsd_lost);
+    for (i = 0; i < BSD_MAX; i++)
+        for (k = 0; k < BSD_MAX_FD; k++) {
+            BsdFd* d = &g_hle.bsd.bsds[i].fd[k];
+            if (d->s || (d->flags & BSD_FD_HELD)) g_bsd_lost[i][k] = 1, n++;
+            d->flags &= ~BSD_FD_HELD;
+        }
+    LOG("state: %d socket(s) read as hung up after the load: a state holds no connection\n", n);
+}
 /* takes the reference s carries. -SNX_EMFILE when the table is full */
 static int fd_add(Bsd* b, SnxSocket* s, int flags, int exempt) {
     pm_lock(&b->lk);
@@ -281,6 +308,10 @@ static int fd_add(Bsd* b, SnxSocket* s, int flags, int exempt) {
             b->fd[i].s = s;
             b->fd[i].flags = flags;
             b->fd[i].exempt = exempt;
+            {
+                int sl = bsd_slot_of(b);
+                if (sl >= 0) g_bsd_lost[sl][i] = 0; /* a descriptor that was lost is new again */
+            }
             pm_unlock(&b->lk);
             return i;
         }
@@ -536,7 +567,11 @@ static int nn_socket_sf_IClient_Poll(SvcObj* self, i32 nfds, i32 timeout, IpcBuf
             }
         }
     }
+    /* the guest thread is blocked for the length of the wait, which a pause and a save both account for */
+    KThread* t = kthread_cur();
+    kthread_block(t);
     int64_t r = snx_net_poll(e, (size_t)extra, bad ? 0 : timeout);
+    kthread_unblock(t);
     u8* out = oa ? GP(oa) : NULL;
     if (r >= 0) r += bad;
     for (i32 k = nfds; k < extra; k++) { /* a companion's hit is its descriptor's, counted once */
@@ -549,7 +584,7 @@ static int nn_socket_sf_IClient_Poll(SvcObj* self, i32 nfds, i32 timeout, IpcBuf
     for (i32 i = 0; i < nfds; i++) {
         i32 fd = (i32)snx_ld_le32(in + i * 8);
         u16 rev = r >= 0 ? poll_out(e[i].revents) : 0;
-        if (r >= 0 && fd >= 0 && !e[i].socket) rev = 0x0020; /* POLLNVAL */
+        if (r >= 0 && fd >= 0 && !e[i].socket) rev = bsd_poll_missing(b, fd);
         if (out) {
             memmove(out + i * 8, in + i * 8, 6);
             snx_st_le16(out + i * 8 + 6, rev);

@@ -58,6 +58,9 @@ void network_room_leave(void);
    + 1, which ipc.c writes */
 /* bsd.c */
 #define BSD_MAX_FD 128
+/* a saved copy holds no connection (its sockets are the host's), so the save sets this bit in flags for each
+   descriptor the guest held: a load reads those as hung up, and the guest sees POLLHUP instead of POLLNVAL */
+#define BSD_FD_HELD 0x40000000
 typedef struct BsdFd {
     SnxSocket* s;
     SnxSocket* bcast; /* a datagram socket bound to the console's address also hears its subnet's broadcasts through
@@ -72,6 +75,9 @@ typedef struct Bsd {
     BsdFd fd[BSD_MAX_FD];
     int system; /* bsd:s, which may open raw sockets and duplicate descriptors */
 } Bsd;
+void bsd_state_sockets_lost(void); /* a load: the descriptors the state held are hung up */
+int bsd_fd_lost(const Bsd* b, i32 fd);
+u16 bsd_poll_missing(const Bsd* b, i32 fd); /* the answer poll gives a descriptor it cannot poll */
 #define BSD_MAX 32 /* bsd:u and bsd:s sessions, 3 KB each: nn::socket::Initialize opens one, and a library may another */
 typedef struct {
     /* the Eden room the console joined with ldn=room (room.c) */

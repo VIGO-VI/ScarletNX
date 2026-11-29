@@ -40,6 +40,7 @@ typedef struct NvnStaged NvnStaged;
 int nvn_state_save(struct StateIo* io, char* why, size_t whysize);
 NvnStaged* nvn_state_parse(struct StateIo* io);
 void nvn_state_install(NvnStaged* s);
+u64 nvn_empty_recording_restore(u64 at); /* the state's empty recording, made again at its address */
 void nvn_state_staged_free(NvnStaged* s);
 void nvn_state_schema(int (*dump)(u64* h, const char* fmt, ...), u64* h);
 

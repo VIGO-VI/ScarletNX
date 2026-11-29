@@ -328,6 +328,13 @@ void nvn_state_install(NvnStaged* s) {
     n->loader = g_nvn.loader;
     n->object.xfb_lock = g_nvn.object.xfb_lock;
     n->cmd.lock = g_nvn.cmd.lock;
+    /* The empty recording's page is the runtime's own, and the game's command buffers hold its address: it is made again
+       at that address so a restored handle resolves. The ounce records are this process's heap, not the game's, and the
+       state's pointer names the saving process's array: they are cleared and made again as programs are registered */
+    n->cmd.empty = nvn_empty_recording_restore(n->cmd.empty);
+    n->object.ounce = NULL;
+    n->object.nounce = 0;
+    n->object.ounce_capacity = 0;
     n->replay.lock = g_nvn.replay.lock;
     n->copy.read_lock = g_nvn.copy.read_lock;
     atomic_store_explicit(&n->queue.clock, (i64)(s->now - plat_ns()),

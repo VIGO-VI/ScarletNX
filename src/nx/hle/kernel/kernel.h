@@ -193,6 +193,7 @@ void core_poll(KThread* t);
    timeout_ms. kernel_release lets them go on. The frontend's thread calls both */
 int kernel_hold(int timeout_ms);
 void kernel_release(void);
+int kernel_running_count(void); /* those that were running game code when the pause stopped them */
 /* a guest thread's hold point: off its core while the game is paused, park saying how it would go on (KThread.park).
    1 when it stopped, and the caller takes its core again */
 int kthread_hold_point(KThread* t, int park);

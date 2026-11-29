@@ -4,7 +4,7 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
     tags: ['v*'] # a version's release (publish.yml)
   pull_request:
     # a draft builds and tests as one ready for review does

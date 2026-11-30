@@ -432,7 +432,8 @@ static int run_round(Round* r, Finder* finders, unsigned threads) {
 /* Every block reachable from the known code, found in rounds: each round makes the keys queued so far on the threads
    (the native back end makes each block then, into its thread's blocks), then queues what follows each, in their order,
    for the next round. A small round runs on the calling thread alone */
-static int discover(Discovery* d, const SnxCodegenOptions* options, unsigned threads, char* error, size_t error_size) {
+static int discover(Discovery* d, const SnxCodegenOptions* options, unsigned threads, size_t ceiling, char* error,
+                    size_t error_size) {
     const SnxProgram* p = d->program;
     if (threads < 1) threads = 1;
     if (threads > 64) threads = 64;
@@ -442,7 +443,7 @@ static int discover(Discovery* d, const SnxCodegenOptions* options, unsigned thr
     int rc = 0;
     for (size_t i = 0; i < threads; ++i) {
         finders[i].x64 = i ? snx_native_arm_new() : d->x64;
-        finders[i].ceiling = (size_t)(snx_native_reach(NULL) / 2);
+        finders[i].ceiling = ceiling;
         if (!finders[i].x64) {
             snprintf(error, error_size, "out of memory");
             rc = -1;
@@ -554,6 +555,7 @@ int snx_build_module_arm(SnxProgram* loaded, const SnxCodegenOptions* options, c
     SnxU32* keys = NULL;
     char** unit_names = NULL;
     const char* exports[1];
+    size_t ceiling;
     char error[1024], *tmp = NULL;
     double start;
     int rc = -1;
@@ -575,9 +577,18 @@ int snx_build_module_arm(SnxProgram* loaded, const SnxCodegenOptions* options, c
         goto done;
     }
     start = snx_seconds();
-    if (discover(&d, options, build->jobs ? build->jobs : 1, error, sizeof(error))) {
+    /* the most a unit's object may be: the build's unit_bytes when it is set, else half of what the calls reach */
+    ceiling = build->unit_bytes ? (size_t)build->unit_bytes : (size_t)(snx_native_reach(NULL) / 2);
+    if (discover(&d, options, build->jobs ? build->jobs : 1, ceiling, error, sizeof(error))) {
         snx_error("AArch32: %s", error);
         goto done;
+    }
+    if (build->unit_count || build->unit_largest) {
+        size_t largest = 0;
+        for (i = 0; i < d.unit_count; ++i)
+            if (d.units[i].size > largest) largest = d.units[i].size;
+        if (build->unit_count) *build->unit_count = d.unit_count;
+        if (build->unit_largest) *build->unit_largest = largest;
     }
     qsort(d.blocks, d.count, sizeof(*d.blocks), compare_block);
     if (!options->quiet) printf("AArch32: %lu blocks found (%.1f s)\n", (unsigned long)d.count, snx_seconds() - start);

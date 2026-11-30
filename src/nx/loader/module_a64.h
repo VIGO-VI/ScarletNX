@@ -21,13 +21,16 @@ typedef struct {
     int jobs_open;
     int quiet;
     /* the most bytes a unit's object may be, 0 for half of what the back end's calls reach (snx_native_reach): a
-       test's smaller one */
+       test's smaller one. Both the 64-bit path (module_a64.c) and the 32-bit path (module_arm.c) read it */
     SnxU64 unit_bytes;
     /* when set, the snx_aot_ wrappers the descriptor got: one per entry when the profile cache's units link (they call
        them), else none */
     size_t* wrappers;
     /* when set, the instructions the analysis found and the module makes ahead of time (0 with --jit-only) */
     size_t* found;
+    /* A32 only, when set: the code units the blocks were made as, and the bytes of the largest of their objects */
+    size_t* unit_count;
+    size_t* unit_largest;
     /* when set, the SSA of the units the native back end made for the module, as it counted it */
     SnxSsaCount* ssa;
     /* --layout: the guest addresses of functions in the order their code takes at the start of the module, each in a

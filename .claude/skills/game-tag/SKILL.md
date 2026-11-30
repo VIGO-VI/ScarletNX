@@ -52,6 +52,9 @@ finds one, and with 0 when the text is clean. Replace each item with the tag, or
 Without `--games`, `scan` finds only title IDs. `scan` cannot find a nickname or a short form of a title. Read the
 text for those.
 
+A text never states the number of games a player has. `scan` does not find a count. Read the text for a count, and
+remove it.
+
 ## The key
 
 The key is the file `game-tag.key` in the config folder of the user:
@@ -62,8 +65,9 @@ The key is the file `game-tag.key` in the config folder of the user:
 
 `--key <FILE>` names a different file. The option goes after the command: `tools/game_tag.py tag --key <FILE> <ID>`.
 
-`tag` and `scan` make the key when the file is not there, and say so on stderr. The key is 32 random bytes with mode
-0600. `which` does not make a key. It tells where the key must be.
+`tag` and `scan` make the key when the file is not there, and say so on stderr. The key is 32 random bytes. The host
+keeps the file to its owner: mode 0600 where the host has file modes, and the profile's ACL on Windows. `which` does
+not make a key. It tells where the key must be.
 
 Two persons get the same tag for a game only when they have the same key. A tag from a different key finds nothing.
 

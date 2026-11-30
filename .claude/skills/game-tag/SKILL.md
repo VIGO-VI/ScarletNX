@@ -52,6 +52,9 @@ finds one, and with 0 when the text is clean. Replace each item with the tag, or
 Without `--games`, `scan` finds only title IDs. `scan` cannot find a nickname or a short form of a title. Read the
 text for those.
 
+A text never states the number of games a player has. `scan` does not find a count. Read the text for a count, and
+remove it.
+
 ## The key
 
 The key is the file `game-tag.key` in the config folder of the user:

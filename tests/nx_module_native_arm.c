@@ -110,6 +110,56 @@ static int build(const char* output) {
     return snx_build_module_arm(&loaded, &options, &job);
 }
 
+/* a program of many blocks, for the split into units: SPLIT_BLOCKS of ADD and BX LR, 8 bytes apart from START, each a
+   hint. Under a SPLIT_CEILING unit ceiling the blocks cannot all sit in one unit: each unit's object is at most twice
+   the ceiling, which is the reach the island of veneers after it covers */
+#define SPLIT_BLOCKS  64u
+#define SPLIT_CEILING (4u << 10)
+static SnxU64 split_hints[SPLIT_BLOCKS];
+
+/* the split program's module as output, cut at ceiling bytes (0: the build's default). units and largest get the
+   units the blocks were made as and the largest unit's object. 0, or the builder's failure, said */
+static int build_split(const char* output, SnxU64 ceiling, size_t* units, size_t* largest) {
+    unsigned char* text = g_nx_module_native_arm.memory + TEXT_OFF;
+    SnxModuleImage image = {0};
+    SnxProgram loaded = {0};
+    SnxCodegenOptions options = {0};
+    SnxModuleBuild job = {0};
+    for (unsigned i = 0; i < SPLIT_BLOCKS; ++i) {
+        snx_st_le32(text + 8 * i, 0xE2800001u);     /* add r0, r0, #1 */
+        snx_st_le32(text + 8 * i + 4, 0xE12FFF1Eu); /* bx lr */
+        split_hints[i] = START + 8 * i;
+    }
+    image.name = "test";
+    image.base = BASE;
+    image.size = sizeof g_nx_module_native_arm.memory;
+    image.image = g_nx_module_native_arm.memory;
+    image.image_size = sizeof g_nx_module_native_arm.memory;
+    image.text_off = TEXT_OFF;
+    image.text_size = 0x1000;
+    loaded.modules = &image;
+    loaded.module_count = 1;
+    loaded.npdm.title_id = 0x0100000000000000ull;
+    loaded.npdm.stack = 0x100000;
+    strcpy(loaded.npdm.name, "test");
+    options.title = "test";
+    options.abi = SNX_ABI;
+    options.quiet = 1;
+    options.chunk_instrs = 1;
+    options.hints = split_hints;
+    options.hint_count = SPLIT_BLOCKS;
+    job.output = output;
+    job.opt = '2';
+    job.jobs = 1;
+    job.quiet = 1;
+    job.unit_bytes = ceiling;
+    job.unit_count = units;
+    job.unit_largest = largest;
+    g_nx_module_native_arm.said[0] = 0;
+    snx_error_sink(sink);
+    return snx_build_module_arm(&loaded, &options, &job);
+}
+
 /* the successor the first block of a pair jumps to: the second block's key, and no more */
 static size_t pair_next(void* user, uint32_t key, size_t units, size_t count, uint32_t keys[2]) {
     (void)user, (void)units, (void)count;
@@ -236,6 +286,26 @@ int snx_test_arm_native(const char* folder) {
     CHECK(rc && !strcmp(g_nx_module_native_arm.said, wanted) && !snx_is_file(output),
           "a host with no native back end for AArch32: %s", g_nx_module_native_arm.said);
     free(output);
+    /* the blocks are cut into units under a ceiling: more than one unit, none over twice the ceiling, and the module
+       links and is written. A build with no ceiling of its own keeps one object of them */
+    {
+        size_t units = 0, largest = 0;
+        output = snx_path_join(folder, "a32-split" SUFFIX);
+        int split_rc = build_split(output, SPLIT_CEILING, &units, &largest);
+        CHECK(!split_rc && snx_is_file(output) && !g_nx_module_native_arm.said[0],
+              "the split program's module, written: %s", g_nx_module_native_arm.said);
+        CHECK(units > 1, "%u blocks under a %u-byte ceiling are made as %zu code units, not one",
+              (unsigned)SPLIT_BLOCKS, (unsigned)SPLIT_CEILING, units);
+        CHECK(largest <= 2 * SPLIT_CEILING,
+              "the largest unit's object is %zu bytes, more than the %u-byte reach of its veneers", largest,
+              (unsigned)(2 * SPLIT_CEILING));
+        free(output);
+        output = snx_path_join(folder, "a32-unsplit" SUFFIX);
+        size_t one = 0;
+        CHECK(!build_split(output, 0, &one, NULL) && one == 1,
+              "the default ceiling keeps the same blocks in %zu code unit(s), one", one);
+        free(output);
+    }
     /* a unit's block branches into another unit's: each entry is global, so the two units link */
     pair_links();
     free(module);
